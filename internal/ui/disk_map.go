@@ -44,22 +44,27 @@ func DrawDiskPanel(g *Grid, x, y, w, h int, snap disk.FragSnapshot, io disk.IOSt
 		return
 	}
 
-	// Reserve 4 rows at the bottom inside the box: 1 blank/spacer + legend + 2 telemetry lines
+	// Reserve 4 rows at the bottom inside the box: 1 spacer + legend + 2 telemetry lines.
+	// Stretch both width and height to fill the entire disk panel cleanly on any terminal size.
 	mapTermRows := h - 6
 	if mapTermRows < 3 {
 		mapTermRows = 3
 	}
-	if mapTermRows > 14 {
-		mapTermRows = 14
-	}
-	// Address column ("0000  ") takes 6 chars
-	colsHD := innerW - 8
-	if colsHD > 80 {
-		colsHD = 80
-	}
+
+	// Start with 4-digit address gutter ("0000  "); switch to 5-digit if total mini-squares >= 10000
+	addrDigits := 4
+	colsHD := innerW - (addrDigits + 4)
 	if colsHD < 16 {
 		colsHD = 16
 	}
+	if colsHD*mapTermRows*2 >= 10000 {
+		addrDigits = 5
+		colsHD = innerW - (addrDigits + 4)
+		if colsHD < 16 {
+			colsHD = 16
+		}
+	}
+	gridX := x + 2 + addrDigits + 2
 	subRows := mapTermRows * 2
 	totalGridCells := colsHD * subRows
 
@@ -79,7 +84,7 @@ func DrawDiskPanel(g *Grid, x, y, w, h int, snap disk.FragSnapshot, io disk.IOSt
 	}
 
 	for tr := 0; tr < mapTermRows; tr++ {
-		addr := fmt.Sprintf("%04d", tr*2*colsHD)
+		addr := fmt.Sprintf("%0*d", addrDigits, tr*2*colsHD)
 		g.Put(x+2, y+1+tr, addr, th.Dim, false)
 		for c := 0; c < colsHD; c++ {
 			topCell := gridCells[(tr*2)*colsHD+c]
@@ -102,7 +107,7 @@ func DrawDiskPanel(g *Grid, x, y, w, h int, snap disk.FragSnapshot, io disk.IOSt
 				default:
 					ch = '░'
 				}
-				g.PutRune(x+8+c, y+1+tr, ch, th.Text, false)
+				g.PutRune(gridX+c, y+1+tr, ch, th.Text, false)
 				continue
 			}
 			topCol, topOcc := colorForCell(topCell)
@@ -110,16 +115,16 @@ func DrawDiskPanel(g *Grid, x, y, w, h int, snap disk.FragSnapshot, io disk.IOSt
 			switch {
 			case !topOcc && !botOcc:
 				// Free space: transparent terminal background with subtle boundary dots (v3 style)
-				g.PutRune(x+8+c, y+1+tr, '·', th.Div, false)
+				g.PutRune(gridX+c, y+1+tr, '·', th.Div, false)
 			case topOcc && !botOcc:
-				g.PutRune(x+8+c, y+1+tr, '▀', topCol, false)
+				g.PutRune(gridX+c, y+1+tr, '▀', topCol, false)
 			case !topOcc && botOcc:
-				g.PutRune(x+8+c, y+1+tr, '▄', botCol, false)
+				g.PutRune(gridX+c, y+1+tr, '▄', botCol, false)
 			default:
 				if topCol == botCol {
-					g.PutRune(x+8+c, y+1+tr, '█', topCol, false)
+					g.PutRune(gridX+c, y+1+tr, '█', topCol, false)
 				} else {
-					g.PutRuneBg(x+8+c, y+1+tr, '▀', topCol, botCol, false)
+					g.PutRuneBg(gridX+c, y+1+tr, '▀', topCol, botCol, false)
 				}
 			}
 		}

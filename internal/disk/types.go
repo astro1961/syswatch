@@ -3,8 +3,9 @@ package disk
 import "time"
 
 const (
-	// DefaultBlocks is the default 64x16 = 1024 fine mini-square matrix.
-	DefaultBlocks = 1024
+	// DefaultBlocks is the high-resolution internal bucket count (4096) so wide/tall terminals
+	// scale up smoothly with true physical precision instead of coarse upsampling.
+	DefaultBlocks = 4096
 	// MaxTopFragmented is the number of worst-fragmented files tracked for F3 view.
 	MaxTopFragmented = 24
 	// FiemapExtentEncoded marks compressed/encoded extents (e.g. btrfs zstd/lzo)

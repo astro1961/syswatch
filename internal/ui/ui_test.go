@@ -34,6 +34,8 @@ func TestRenderGridInvariants(t *testing.T) {
 		{90, 30},
 		{114, 34},
 		{150, 44},
+		{200, 55},
+		{240, 65},
 	}
 	modes := []RAMViewMode{RAMViewMap, RAMViewDonut}
 

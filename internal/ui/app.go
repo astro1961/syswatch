@@ -410,22 +410,34 @@ func (m *Model) RenderGrid(w, h int) *Grid {
 	}
 	g.PutTrunc(rx, 0, w-1-rx, rightHdr, th.Dim, false)
 
-	// ── LAYOUT GEOMETRY ──
+	// ── LAYOUT GEOMETRY (fully responsive to terminal size) ──
 	topH := 15
 	if h < 26 {
 		topH = 13
+	} else if h > 36 {
+		topH = int(math.Round(float64(h) * 0.42))
+		if topH < 15 {
+			topH = 15
+		}
+		if topH > 25 {
+			topH = 25
+		}
+		// Keep topH odd so CPU ↑ and GPU ↓ halves have identical height (halfH = (topH-6)/2)
+		if topH%2 == 0 {
+			topH--
+		}
 	}
 	botY := 1 + topH
 	botH := h - 1 - botY
 	if botH < 8 {
 		botH = 8
 	}
-	leftW := int(math.Round(float64(w) * 0.34))
+	leftW := int(math.Round(float64(w) * 0.32))
 	if leftW < 34 {
 		leftW = 34
 	}
-	if leftW > 46 {
-		leftW = 46
+	if leftW > 56 {
+		leftW = 56
 	}
 	if w-leftW < 40 {
 		leftW = max(28, w-40)
@@ -447,16 +459,53 @@ func (m *Model) RenderGrid(w, h int) *Grid {
 	topRightTitle := fmt.Sprintf("%s · %ds · %.1fs", FormatGiB(m.sysSnap.Mem.Total), histSecs, m.cfg.Interval.Seconds())
 	g.Box(0, 1, w, topH, "mem · cpu ↑ / gpu ↓", topRightTitle, th.Border, th.Text, th.Subtext)
 
-	// Mirrored Braille waveform positioned right beside/hugging the RAM visual
-	waveX := 26
-	if m.ramView == RAMViewDonut {
-		waveX = 21
-	}
-	waveW := w - 2 - waveX
 	halfH := (topH - 6) / 2
 	if halfH < 3 {
 		halfH = 3
 	}
+	ramRows := halfH*2 + 1 // 9 rows on default topH=15, grows up to 19 rows on tall screens
+
+	// Responsive RAM visual width:
+	// - Map mode stretches smoothly with terminal width (22..52 cols)
+	// - Donut mode keeps a true 1:1 circle proportional to vertical rows (2*donutRows + 2), clamped to screen width
+	ramW := 22
+	if m.ramView == RAMViewDonut {
+		ramW = (ramRows+1)*2 + 2
+		maxDonutW := w/3 - 2
+		if ramW > maxDonutW {
+			ramW = maxDonutW
+		}
+		if ramW < 18 {
+			ramW = 18
+		}
+		if ramW%2 == 1 {
+			ramW--
+		}
+	} else {
+		ramW = int(math.Round(float64(w) * 0.22))
+		if ramW < 22 {
+			ramW = 22
+		}
+		if ramW > 52 {
+			ramW = 52
+		}
+		// Never crowd out the CPU/GPU waveform
+		if w-ramW-8 < 42 {
+			ramW = max(18, w-50)
+		}
+	}
+
+	ramOx := 3
+	ramEnd := ramOx + ramW
+	divX := ramEnd + 1
+	panelRightX := divX + 2
+
+	// Mirrored Braille waveform starts immediately beside/hugging the RAM visual and spans full right width
+	waveX := ramEnd + 2
+	if m.ramView == RAMViewDonut {
+		waveX = max(ramOx+8, ramEnd-3)
+	}
+	waveW := w - 2 - waveX
 	DrawMirroredBraille(g, waveX, 3, waveW, halfH, m.cpuHist, m.gpuHist, th)
 
 	// RAM visual on left side of top box (Default: 1:1 mini-square RAM map; 'v' toggles Donut)
@@ -468,17 +517,16 @@ func (m *Model) RenderGrid(w, h int) *Grid {
 	if m.sysSnap.Mem.Total > 0 {
 		usedPct = float64(ramUsed) / float64(m.sysSnap.Mem.Total) * 100.0
 	}
-	ramRows := halfH*2 + 1 // 9 rows on default topH=15
 	if m.ramView == RAMViewDonut {
 		centerTop := fmt.Sprintf("%2.0f%%", usedPct)
 		centerBot := fmt.Sprintf("%s/%s", FormatBytesShort(ramUsed), FormatBytesShort(m.sysSnap.Mem.Total))
-		DrawRAMDonut(g, 3, 2, 22, ramRows+1, ramSlices, m.sysSnap.Mem.Total, centerTop, centerBot, th)
+		DrawRAMDonut(g, ramOx, 2, ramW, ramRows+1, ramSlices, m.sysSnap.Mem.Total, centerTop, centerBot, th)
 	} else {
-		DrawRAMMap(g, 3, 2, 22, ramRows, ramSlices, m.sysSnap.Mem.Total, usedPct, m.sysSnap.Mem.FragPct, m.sysSnap.Mem.HasFragPct, th)
+		DrawRAMMap(g, ramOx, 2, ramW, ramRows, ramSlices, m.sysSnap.Mem.Total, usedPct, m.sysSnap.Mem.FragPct, m.sysSnap.Mem.HasFragPct, th)
 	}
 
 	// CPU Header line (row 2, calm single teal accent)
-	cx := 27
+	cx := panelRightX
 	g.Put(cx, 2, "■", th.CPUHi, true)
 	g.Put(cx+2, 2, "CPU ", th.Text, true)
 	cpuPctStr := fmt.Sprintf("%2.0f%%", m.sysSnap.CPU.UsagePct)
@@ -507,24 +555,24 @@ func (m *Model) RenderGrid(w, h int) *Grid {
 	r1 := 1 + topH - 3
 	r2 := 1 + topH - 2
 
-	// Left: Used + Cache + Swap
-	g.Put(3, r1, "Used ", th.Dim, false)
+	// Left: Used + Cache + Swap (scales cleanly inside ramOx..divX-1)
+	g.Put(ramOx, r1, "Used ", th.Dim, false)
 	uStr := FormatBytesShort(ramUsed)
-	g.Put(8, r1, uStr, th.Text, true)
+	g.Put(ramOx+5, r1, uStr, th.Text, true)
 	cacheBytes := m.sysSnap.Mem.FileCache
 	if cacheBytes == 0 {
 		cacheBytes = m.sysSnap.Mem.Cache
 	}
-	if cacheBytes > 0 {
-		g.Put(14, r1, "■", th.CacheCol, false)
-		g.Put(16, r1, FormatBytesShort(cacheBytes), th.Dim, false)
+	if cacheBytes > 0 && ramOx+11+len(FormatBytesShort(cacheBytes))+2 < divX {
+		g.Put(ramOx+11, r1, "■", th.CacheCol, false)
+		g.Put(ramOx+13, r1, FormatBytesShort(cacheBytes), th.Dim, false)
 	}
-	g.Put(3, r2, "Swap ", th.Dim, false)
+	g.Put(ramOx, r2, "Swap ", th.Dim, false)
 	if m.sysSnap.Mem.SwapTotal > 0 {
 		swStr := fmt.Sprintf("%s/%s ", FormatBytesShort(m.sysSnap.Mem.SwapUsed), FormatBytesShort(m.sysSnap.Mem.SwapTotal))
-		g.Put(8, r2, swStr, th.DiskOK, false)
-		barX := 8 + len([]rune(swStr))
-		barW := 24 - barX
+		g.Put(ramOx+5, r2, swStr, th.DiskOK, false)
+		barX := ramOx + 5 + len([]rune(swStr))
+		barW := divX - 1 - barX
 		if barW >= 4 {
 			swRatio := clamp01(float64(m.sysSnap.Mem.SwapUsed) / float64(m.sysSnap.Mem.SwapTotal))
 			filled := int(math.Round(swRatio * float64(barW)))
@@ -532,14 +580,14 @@ func (m *Model) RenderGrid(w, h int) *Grid {
 			g.Put(barX+filled, r2, strings.Repeat("░", barW-filled), th.Surface, false)
 		}
 	} else {
-		g.Put(8, r2, "off", th.Dim, false)
+		g.Put(ramOx+5, r2, "off", th.Dim, false)
 	}
 
-	g.PutRune(25, r1, '│', th.Div, false)
-	g.PutRune(25, r2, '│', th.Div, false)
+	g.PutRune(divX, r1, '│', th.Div, false)
+	g.PutRune(divX, r2, '│', th.Div, false)
 
 	// Right: GPU footer (calm single mauve accent)
-	gx := 27
+	gx := panelRightX
 	g.Put(gx, r1, "■", th.GPUHi, true)
 	g.Put(gx+2, r1, "GPU ", th.Text, true)
 	if m.gpuStats.Available {

@@ -90,36 +90,38 @@ func (d *DemoGenerator) Next() (sysinfo.Snapshot, gpu.Stats, disk.FragSnapshot, 
 	}
 
 	cells := make([]disk.CellSummary, disk.DefaultBlocks)
-	liveIdx := (500 + d.tick*3) % 780
-	for idx := 0; idx < disk.DefaultBlocks; idx++ {
+	nCells := disk.DefaultBlocks
+	livePos := (int(float64(nCells)*0.49) + d.tick*12) % int(float64(nCells)*0.76)
+	for idx := 0; idx < nCells; idx++ {
+		f := float64(idx) / float64(nCells)
 		var occ float64
 		var frag float64
 		switch {
-		case idx < 190:
+		case f < 0.185:
 			if idx%29 != 0 {
 				occ = 0.96
 			} else {
 				occ = 0.62
 			}
-		case idx < 380:
+		case f < 0.37:
 			if (idx*17)%100 > 12 {
 				occ = 0.92
 			}
-			if (idx >= 240 && idx <= 258) || (idx >= 310 && idx <= 324) || idx%37 == 5 {
+			if (f >= 0.234 && f <= 0.252) || (f >= 0.302 && f <= 0.316) || idx%37 == 5 {
 				frag = 0.90
 			}
-		case idx < 640:
+		case f < 0.625:
 			h := float64((idx*43+19)%100) / 100.0
-			if (idx >= 410 && idx <= 465) || (idx >= 520 && idx <= 560) {
+			if (f >= 0.40 && f <= 0.454) || (f >= 0.508 && f <= 0.547) {
 				occ = 0.95
 			} else if h >= 0.16 {
 				occ = 0.30 + 0.68*h
-				if h > 0.72 || (idx >= 475 && idx <= 496) || (idx >= 590 && idx <= 612) {
+				if h > 0.72 || (f >= 0.464 && f <= 0.484) || (f >= 0.576 && f <= 0.598) {
 					frag = 0.85
 				}
 			}
-		case idx < 810:
-			if idx >= 680 && idx <= 735 {
+		case f < 0.79:
+			if f >= 0.664 && f <= 0.718 {
 				occ = 0.96
 			} else {
 				h := float64((idx*61+7)%100) / 100.0
@@ -131,11 +133,11 @@ func (d *DemoGenerator) Next() (sysinfo.Snapshot, gpu.Stats, disk.FragSnapshot, 
 				}
 			}
 		default:
-			if idx == 842 || idx == 843 || idx == 844 || idx == 895 || idx == 896 || idx == 940 {
+			if (f >= 0.822 && f <= 0.825) || (f >= 0.874 && f <= 0.876) || (f >= 0.918 && f <= 0.920) {
 				occ = 0.45
 			}
 		}
-		live := idx >= liveIdx && idx <= liveIdx+3
+		live := idx >= livePos && idx <= livePos+10
 		cells[idx] = disk.CellSummary{Occupancy: occ, FragRatio: frag, Live: live}
 	}
 
