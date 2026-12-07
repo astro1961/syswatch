@@ -1,0 +1,777 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/astro1961/syswatch/internal/disk"
+	"github.com/astro1961/syswatch/internal/gpu"
+	"github.com/astro1961/syswatch/internal/grouping"
+	"github.com/astro1961/syswatch/internal/sysinfo"
+)
+
+const (
+	AppVersion  = "v0.1"
+	historySize = 180
+)
+
+// Config configures the syswatch Bubble Tea TUI model.
+type Config struct {
+	Interval time.Duration
+	DiskDev  string
+	ScanRoot string
+	RAMView  RAMViewMode
+	Theme    Theme
+	Demo     bool
+	Width    int
+	Height   int
+}
+
+type tickMsg time.Time
+
+type sampleMsg struct {
+	sys  sysinfo.Snapshot
+	gpu  gpu.Stats
+	disk disk.FragSnapshot
+	io   disk.IOStats
+	vols []disk.Volume
+}
+
+// Model implements tea.Model for the read-only SYSWATCH dashboard.
+type Model struct {
+	cfg    Config
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	sysCol      sysinfo.Collector
+	gpuCol      gpu.Collector
+	ioTracker   *disk.IOTracker
+	mapper      *disk.LiveMapper
+	dockerCache *sysinfo.DockerCache
+	demoGen     *DemoGenerator
+	pinner      *grouping.ColorPinner
+
+	width  int
+	height int
+
+	sysSnap  sysinfo.Snapshot
+	gpuStats gpu.Stats
+	diskSnap disk.FragSnapshot
+	ioStats  disk.IOStats
+	volumes  []disk.Volume
+
+	cpuHist []float64
+	gpuHist []float64
+
+	ramView      RAMViewMode
+	groupMode    bool
+	sortMode     grouping.SortMode
+	topFragsMode bool
+	showHelp     bool
+	showDisks    bool
+
+	procSelected int
+	procScroll   int
+	diskSelected int
+	demoZoom     int
+}
+
+// NewModel initializes the read-only telemetry collectors and TUI state.
+func NewModel(cfg Config) *Model {
+	if cfg.Interval < 200*time.Millisecond {
+		cfg.Interval = time.Second
+	}
+	w, h := cfg.Width, cfg.Height
+	if w <= 0 {
+		w = 114
+	}
+	if h <= 0 {
+		h = 34
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	m := &Model{
+		cfg:       cfg,
+		ctx:       ctx,
+		cancel:    cancel,
+		width:     w,
+		height:    h,
+		ramView:   cfg.RAMView,
+		groupMode: true,
+		sortMode:  grouping.SortByMem,
+		pinner:    grouping.NewColorPinner(len(cfg.Theme.ProcColors)),
+		demoZoom:  1,
+	}
+
+	if cfg.Demo {
+		m.demoGen = NewDemoGenerator()
+		m.cpuHist, m.gpuHist = m.demoGen.SeedHistory(historySize)
+		m.sysSnap, m.gpuStats, m.diskSnap, m.ioStats = m.demoGen.Next()
+		m.volumes = []disk.Volume{
+			m.diskSnap.Volume,
+			{Device: "/dev/nvme1n1p1", MountPoint: "/mnt/data", FSType: "ext4", TotalBytes: 1000 * 1024 * 1024 * 1024, UsedBytes: 420 * 1024 * 1024 * 1024, FreeBytes: 580 * 1024 * 1024 * 1024},
+		}
+		return m
+	}
+
+	m.sysCol = sysinfo.NewCollector()
+	m.gpuCol = gpu.NewCollector()
+	m.ioTracker = disk.NewIOTracker()
+	m.dockerCache = sysinfo.NewDockerCache()
+
+	vols, _ := disk.ListVolumes()
+	m.volumes = vols
+	var chosen disk.Volume
+	if len(vols) > 0 {
+		chosen = vols[0]
+		if cfg.DiskDev != "" {
+			for i, v := range vols {
+				if strings.EqualFold(v.Device, cfg.DiskDev) || strings.EqualFold(v.MountPoint, cfg.DiskDev) {
+					chosen = v
+					m.diskSelected = i
+					break
+				}
+			}
+		}
+	}
+	m.mapper = disk.NewLiveMapper(chosen, cfg.ScanRoot, disk.DefaultBlocks)
+	m.mapper.Start(ctx)
+
+	// Take initial synchronous sample so frame 1 is immediately populated
+	m.sampleOnce()
+	return m
+}
+
+// Close releases background watchers and goroutines cleanly.
+func (m *Model) Close() {
+	if m.mapper != nil {
+		m.mapper.Stop()
+	}
+	if m.cancel != nil {
+		m.cancel()
+	}
+}
+
+// Refresh synchronously collects a fresh sample (used by --once mode).
+func (m *Model) Refresh() {
+	m.sampleOnce()
+}
+
+func (m *Model) sampleOnce() {
+	if m.cfg.Demo {
+		m.sysSnap, m.gpuStats, m.diskSnap, m.ioStats = m.demoGen.Next()
+		m.diskSnap.Zoom = m.demoZoom
+		m.pushHistory(m.sysSnap.CPU.UsagePct/100.0, m.gpuStats.UtilPct/100.0)
+		return
+	}
+	if snap, err := m.sysCol.Collect(); err == nil {
+		m.sysSnap = snap
+	}
+	m.gpuStats = m.gpuCol.Collect()
+	m.ioStats = m.ioTracker.Sample()
+	if vols, err := disk.ListVolumes(); err == nil && len(vols) > 0 {
+		m.volumes = vols
+		for _, v := range vols {
+			if m.mapper != nil {
+				m.mapper.UpdateVolumeStats(v)
+			}
+		}
+	}
+	if m.mapper != nil {
+		m.diskSnap = m.mapper.Snapshot()
+	}
+	gpuUtil := 0.0
+	if m.gpuStats.Available {
+		gpuUtil = m.gpuStats.UtilPct / 100.0
+	}
+	m.pushHistory(m.sysSnap.CPU.UsagePct/100.0, gpuUtil)
+}
+
+func (m *Model) pushHistory(cpuVal, gpuVal float64) {
+	m.cpuHist = append(m.cpuHist, clamp01(cpuVal))
+	if len(m.cpuHist) > historySize {
+		m.cpuHist = m.cpuHist[len(m.cpuHist)-historySize:]
+	}
+	m.gpuHist = append(m.gpuHist, clamp01(gpuVal))
+	if len(m.gpuHist) > historySize {
+		m.gpuHist = m.gpuHist[len(m.gpuHist)-historySize:]
+	}
+}
+
+func (m *Model) Init() tea.Cmd {
+	return m.tickCmd()
+}
+
+func (m *Model) tickCmd() tea.Cmd {
+	return tea.Tick(m.cfg.Interval, func(t time.Time) tea.Msg {
+		return tickMsg(t)
+	})
+}
+
+func (m *Model) collectAsyncCmd() tea.Cmd {
+	return func() tea.Msg {
+		if m.cfg.Demo {
+			s, g, d, io := m.demoGen.Next()
+			d.Zoom = m.demoZoom
+			return sampleMsg{sys: s, gpu: g, disk: d, io: io, vols: m.volumes}
+		}
+		var out sampleMsg
+		if s, err := m.sysCol.Collect(); err == nil {
+			out.sys = s
+		}
+		out.gpu = m.gpuCol.Collect()
+		out.io = m.ioTracker.Sample()
+		if vols, err := disk.ListVolumes(); err == nil && len(vols) > 0 {
+			out.vols = vols
+			for _, v := range vols {
+				if m.mapper != nil {
+					m.mapper.UpdateVolumeStats(v)
+				}
+			}
+		}
+		if m.mapper != nil {
+			out.disk = m.mapper.Snapshot()
+		}
+		return out
+	}
+}
+
+func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		if msg.Width > 0 {
+			m.width = msg.Width
+		}
+		if msg.Height > 0 {
+			m.height = msg.Height
+		}
+		return m, nil
+
+	case tickMsg:
+		return m, tea.Batch(m.collectAsyncCmd(), m.tickCmd())
+
+	case sampleMsg:
+		if msg.sys.Mem.Total > 0 || len(msg.sys.Processes) > 0 {
+			m.sysSnap = msg.sys
+		}
+		m.gpuStats = msg.gpu
+		m.ioStats = msg.io
+		if len(msg.vols) > 0 {
+			m.volumes = msg.vols
+		}
+		if len(msg.disk.Cells) > 0 || msg.disk.Volume.TotalBytes > 0 {
+			m.diskSnap = msg.disk
+		}
+		gpuUtil := 0.0
+		if m.gpuStats.Available {
+			gpuUtil = m.gpuStats.UtilPct / 100.0
+		}
+		m.pushHistory(m.sysSnap.CPU.UsagePct/100.0, gpuUtil)
+		return m, nil
+
+	case tea.KeyMsg:
+		return m.handleKey(msg)
+	}
+	return m, nil
+}
+
+func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+
+	// Always allow quit
+	switch key {
+	case "ctrl+c", "q", "f10":
+		return m, tea.Quit
+	}
+
+	// Overlay navigation
+	if m.showHelp {
+		if key == "esc" || key == "f1" || key == "?" || key == "enter" {
+			m.showHelp = false
+		}
+		return m, nil
+	}
+
+	if m.showDisks {
+		switch key {
+		case "esc", "f2", "d":
+			m.showDisks = false
+		case "up", "k":
+			if m.diskSelected > 0 {
+				m.diskSelected--
+			}
+		case "down", "j":
+			if m.diskSelected < len(m.volumes)-1 {
+				m.diskSelected++
+			}
+		case "enter":
+			if m.diskSelected >= 0 && m.diskSelected < len(m.volumes) {
+				v := m.volumes[m.diskSelected]
+				if m.mapper != nil {
+					m.mapper.SwitchVolume(m.ctx, v, "")
+					m.diskSnap = m.mapper.Snapshot()
+				} else if m.cfg.Demo {
+					m.diskSnap.Volume = v
+				}
+			}
+			m.showDisks = false
+		}
+		return m, nil
+	}
+
+	// Main dashboard read-only keys
+	switch key {
+	case "f1", "?":
+		m.showHelp = !m.showHelp
+	case "f2", "d":
+		m.showDisks = !m.showDisks
+	case "f3", "m":
+		m.topFragsMode = !m.topFragsMode
+	case "f5", "s":
+		m.sortMode = (m.sortMode + 1) % 3
+		m.procSelected = 0
+		m.procScroll = 0
+	case "f6", "g":
+		m.groupMode = !m.groupMode
+		m.procSelected = 0
+		m.procScroll = 0
+	case "v":
+		if m.ramView == RAMViewMap {
+			m.ramView = RAMViewDonut
+		} else {
+			m.ramView = RAMViewMap
+		}
+	case "+", "=":
+		if m.mapper != nil {
+			m.mapper.ZoomIn()
+			m.diskSnap = m.mapper.Snapshot()
+		} else if m.cfg.Demo && m.demoZoom < 8 {
+			m.demoZoom *= 2
+			m.diskSnap.Zoom = m.demoZoom
+		}
+	case "-", "_":
+		if m.mapper != nil {
+			m.mapper.ZoomOut()
+			m.diskSnap = m.mapper.Snapshot()
+		} else if m.cfg.Demo && m.demoZoom > 1 {
+			m.demoZoom /= 2
+			m.diskSnap.Zoom = m.demoZoom
+		}
+	case "up", "k":
+		if m.procSelected > 0 {
+			m.procSelected--
+		}
+	case "down", "j":
+		m.procSelected++
+	case "home":
+		m.procSelected = 0
+		m.procScroll = 0
+	}
+	return m, nil
+}
+
+// RenderGrid builds the full 2D Grid frame for dimensions (w, h).
+func (m *Model) RenderGrid(w, h int) *Grid {
+	if w < 64 {
+		w = 64
+	}
+	if h < 22 {
+		h = 22
+	}
+	th := m.cfg.Theme
+	g := NewGrid(w, h, th.Text)
+
+	// ── HEADER BAR (Row 0) ──
+	g.Put(1, 0, "SYSWATCH", th.Hi, true)
+	hdrX := 10
+	g.Put(hdrX, 0, AppVersion, th.Dim, false)
+	if m.cfg.Demo {
+		g.Put(hdrX+len(AppVersion)+1, 0, "DEMO", th.DiskFrag, true)
+	}
+	gpuLabel := "No GPU"
+	if m.gpuStats.Available {
+		gpuLabel = m.gpuStats.Name
+	}
+	nowStr := time.Now().Format("15:04:05")
+	rightHdr := fmt.Sprintf("%s · %s · %s · %d×%d · %s",
+		nonEmpty(m.sysSnap.Host.OS, "OS"),
+		nonEmpty(m.sysSnap.Host.CPUModel, "CPU"),
+		gpuLabel,
+		w, h, nowStr)
+	rx := w - 1 - len([]rune(rightHdr))
+	if rx < 22 {
+		rx = 22
+	}
+	g.PutTrunc(rx, 0, w-1-rx, rightHdr, th.Dim, false)
+
+	// ── LAYOUT GEOMETRY ──
+	topH := 15
+	if h < 26 {
+		topH = 13
+	}
+	botY := 1 + topH
+	botH := h - 1 - botY
+	if botH < 8 {
+		botH = 8
+	}
+	leftW := int(math.Round(float64(w) * 0.34))
+	if leftW < 34 {
+		leftW = 34
+	}
+	if leftW > 46 {
+		leftW = 46
+	}
+	if w-leftW < 40 {
+		leftW = max(28, w-40)
+	}
+	rightX := leftW
+	rightW := w - leftW
+
+	// Build process/group rows & RAM slices with 1:1 color binding
+	procRows, ramSlices, otherBytes, otherCount := m.buildRowsAndSlices()
+	if m.procSelected >= len(procRows) && len(procRows) > 0 {
+		m.procSelected = len(procRows) - 1
+	}
+
+	// ── UNIFIED PANORAMIC TOP BOX (RAM Map/Donut + Hugging Mirrored CPU↑/GPU↓ Wave) ──
+	histSecs := int(m.cfg.Interval.Seconds() * 60)
+	if histSecs <= 0 {
+		histSecs = 60
+	}
+	topRightTitle := fmt.Sprintf("%s · %ds · %.1fs", FormatGiB(m.sysSnap.Mem.Total), histSecs, m.cfg.Interval.Seconds())
+	g.Box(0, 1, w, topH, "mem · cpu ↑ / gpu ↓", topRightTitle, th.Border, th.Text, th.Subtext)
+
+	// Mirrored Braille waveform positioned right beside/hugging the RAM visual
+	waveX := 26
+	if m.ramView == RAMViewDonut {
+		waveX = 21
+	}
+	waveW := w - 2 - waveX
+	halfH := (topH - 6) / 2
+	if halfH < 3 {
+		halfH = 3
+	}
+	DrawMirroredBraille(g, waveX, 3, waveW, halfH, m.cpuHist, m.gpuHist, th)
+
+	// RAM visual on left side of top box (Default: 1:1 mini-square RAM map; 'v' toggles Donut)
+	ramUsed := m.sysSnap.Mem.InUse
+	if ramUsed == 0 {
+		ramUsed = m.sysSnap.Mem.Used
+	}
+	usedPct := 0.0
+	if m.sysSnap.Mem.Total > 0 {
+		usedPct = float64(ramUsed) / float64(m.sysSnap.Mem.Total) * 100.0
+	}
+	ramRows := halfH*2 + 1 // 9 rows on default topH=15
+	if m.ramView == RAMViewDonut {
+		centerTop := fmt.Sprintf("%2.0f%%", usedPct)
+		centerBot := fmt.Sprintf("%s/%s", FormatBytesShort(ramUsed), FormatBytesShort(m.sysSnap.Mem.Total))
+		DrawRAMDonut(g, 3, 2, 22, ramRows+1, ramSlices, m.sysSnap.Mem.Total, centerTop, centerBot, th)
+	} else {
+		DrawRAMMap(g, 3, 2, 22, ramRows, ramSlices, m.sysSnap.Mem.Total, usedPct, m.sysSnap.Mem.FragPct, m.sysSnap.Mem.HasFragPct, th)
+	}
+
+	// CPU Header line (row 2, calm single teal accent)
+	cx := 27
+	g.Put(cx, 2, "■", th.CPUHi, true)
+	g.Put(cx+2, 2, "CPU ", th.Text, true)
+	cpuPctStr := fmt.Sprintf("%2.0f%%", m.sysSnap.CPU.UsagePct)
+	g.Put(cx+6, 2, cpuPctStr, th.CPUHi, true)
+
+	metaX := cx + 11
+	if m.sysSnap.CPU.FreqGHz > 0 && metaX+10 < w-9 {
+		fStr := fmt.Sprintf("%.2f GHz", m.sysSnap.CPU.FreqGHz)
+		g.Put(metaX, 2, fStr, th.Subtext, false)
+		metaX += len(fStr) + 3
+	}
+	if m.sysSnap.CPU.HasTemp && metaX+7 < w-9 {
+		tStr := fmt.Sprintf("%.0f°C", m.sysSnap.CPU.TempC)
+		g.Put(metaX, 2, tStr, th.Subtext, false)
+		metaX += len([]rune(tStr)) + 3
+	}
+	if m.sysSnap.CPU.HasLoad && metaX+22 < w-9 {
+		g.Put(metaX, 2, "Load ", th.Dim, false)
+		g.Put(metaX+5, 2, fmt.Sprintf("%.2f  %.2f  %.2f", m.sysSnap.CPU.Load1, m.sysSnap.CPU.Load5, m.sysSnap.CPU.Load15), th.Subtext, false)
+	}
+	if w-8 > cx+12 {
+		g.Put(w-8, 2, "100% ↑", th.Dim, false)
+	}
+
+	// Bottom two rows inside the unified top box
+	r1 := 1 + topH - 3
+	r2 := 1 + topH - 2
+
+	// Left: Used + Cache + Swap
+	g.Put(3, r1, "Used ", th.Dim, false)
+	uStr := FormatBytesShort(ramUsed)
+	g.Put(8, r1, uStr, th.Text, true)
+	cacheBytes := m.sysSnap.Mem.FileCache
+	if cacheBytes == 0 {
+		cacheBytes = m.sysSnap.Mem.Cache
+	}
+	if cacheBytes > 0 {
+		g.Put(14, r1, "■", th.CacheCol, false)
+		g.Put(16, r1, FormatBytesShort(cacheBytes), th.Dim, false)
+	}
+	g.Put(3, r2, "Swap ", th.Dim, false)
+	if m.sysSnap.Mem.SwapTotal > 0 {
+		swStr := fmt.Sprintf("%s/%s ", FormatBytesShort(m.sysSnap.Mem.SwapUsed), FormatBytesShort(m.sysSnap.Mem.SwapTotal))
+		g.Put(8, r2, swStr, th.DiskOK, false)
+		barX := 8 + len([]rune(swStr))
+		barW := 24 - barX
+		if barW >= 4 {
+			swRatio := clamp01(float64(m.sysSnap.Mem.SwapUsed) / float64(m.sysSnap.Mem.SwapTotal))
+			filled := int(math.Round(swRatio * float64(barW)))
+			g.Put(barX, r2, strings.Repeat("█", filled), th.DiskOK, false)
+			g.Put(barX+filled, r2, strings.Repeat("░", barW-filled), th.Surface, false)
+		}
+	} else {
+		g.Put(8, r2, "off", th.Dim, false)
+	}
+
+	g.PutRune(25, r1, '│', th.Div, false)
+	g.PutRune(25, r2, '│', th.Div, false)
+
+	// Right: GPU footer (calm single mauve accent)
+	gx := 27
+	g.Put(gx, r1, "■", th.GPUHi, true)
+	g.Put(gx+2, r1, "GPU ", th.Text, true)
+	if m.gpuStats.Available {
+		g.Put(gx+6, r1, fmt.Sprintf("%2.0f%%", m.gpuStats.UtilPct), th.GPUHi, true)
+		gmx := gx + 11
+		if m.gpuStats.FreqMHz > 0 && gmx+10 < w-9 {
+			fs := fmt.Sprintf("%d MHz", m.gpuStats.FreqMHz)
+			g.Put(gmx, r1, fs, th.Subtext, false)
+			gmx += len(fs) + 3
+		}
+		if m.gpuStats.HasTemp && gmx+7 < w-9 {
+			ts := fmt.Sprintf("%.0f°C", m.gpuStats.TempC)
+			g.Put(gmx, r1, ts, th.Subtext, false)
+			gmx += len([]rune(ts)) + 3
+		}
+		if m.gpuStats.HasVRAM && m.gpuStats.VRAMTotal > 0 && gmx+22 < w-9 {
+			g.Put(gmx, r1, "VRAM ", th.Dim, false)
+			vs := fmt.Sprintf("%s/%s ", FormatBytesShort(m.gpuStats.VRAMUsed), FormatBytesShort(m.gpuStats.VRAMTotal))
+			g.Put(gmx+5, r1, vs, th.GPUHi, true)
+			bx := gmx + 5 + len([]rune(vs))
+			if bx+11 < w-9 {
+				vr := clamp01(float64(m.gpuStats.VRAMUsed) / float64(m.gpuStats.VRAMTotal))
+				filled := int(math.Round(vr * 10.0))
+				g.Put(bx, r1, strings.Repeat("█", filled), th.GPUHi, false)
+				g.Put(bx+filled, r1, strings.Repeat("░", 10-filled), th.Surface, false)
+				gmx = bx + 12
+			}
+		}
+		if m.gpuStats.HasPower && gmx+6 < w-9 {
+			g.Put(gmx, r1, fmt.Sprintf("%.0fW", m.gpuStats.PowerW), th.Subtext, false)
+		}
+	} else {
+		g.Put(gx+6, r1, "N/A", th.Dim, false)
+	}
+	if w-8 > gx+12 {
+		g.Put(w-8, r1, "100% ↓", th.Dim, false)
+	}
+
+	g.Put(gx, r2, fmt.Sprintf("HISTORY: %ds", histSecs), th.Dim, false)
+	viewHint := fmt.Sprintf("RAM: %s [v]", m.ramView.String())
+	if gx+16+len(viewHint) < w-8 {
+		g.Put(gx+16, r2, viewHint, th.Dim, false)
+	}
+	g.Put(w-5, r2, "NOW", th.Dim, false)
+
+	// ── BOTTOM-LEFT: PROCESSES / GROUPS ──
+	DrawProcPanel(
+		g, 0, botY, leftW, botH,
+		procRows, m.procSelected, m.procScroll,
+		m.sysSnap.TotalProcs, m.sysSnap.TotalThreads,
+		m.sortMode.Label(), m.groupMode,
+		otherBytes, otherCount, th,
+	)
+
+	// ── BOTTOM-RIGHT: FINE MINI-SQUARE DISK FRAGMENTATION MAP ──
+	DrawDiskPanel(g, rightX, botY, rightW, botH, m.diskSnap, m.ioStats, m.topFragsMode, th)
+
+	// ── FOOTER BAR (Strictly Read-Only Hotkeys) ──
+	fy := h - 1
+	g.Put(1, fy, "UP ", th.Dim, false)
+	upStr := FormatDuration(m.sysSnap.CPU.Uptime)
+	g.Put(4, fy, upStr, th.Subtext, false)
+	fx := 4 + len(upStr) + 1
+	g.PutRune(fx, fy, '│', th.Div, false)
+	fx += 2
+
+	zoom := m.diskSnap.Zoom
+	if zoom < 1 {
+		zoom = 1
+	}
+	grpLbl := "PIDs"
+	if m.groupMode {
+		grpLbl = "Groups"
+	}
+	hotkeys := []struct {
+		key string
+		lbl string
+		col RGB
+	}{
+		{"F1", "Help", th.Hi},
+		{"F2", "Disks", th.Hi},
+		{"F3", "Frags", th.Hi},
+		{"F5", "Sort", th.Hi},
+		{"F6", grpLbl, th.Hi},
+		{"v", "RAM:" + m.ramView.String(), th.CPUHi},
+		{"+/-", fmt.Sprintf("Zoom(%dx)", zoom), th.CPUHi},
+		{"F10/q", "Quit", th.Hi},
+	}
+	for _, hk := range hotkeys {
+		need := len(hk.key) + 1 + len(hk.lbl) + 2
+		if fx+need > w-1 {
+			break
+		}
+		g.Put(fx, fy, hk.key, hk.col, true)
+		fx += len(hk.key) + 1
+		g.Put(fx, fy, hk.lbl, th.Dim, false)
+		fx += len(hk.lbl) + 2
+	}
+
+	// Overlays on top
+	if m.showDisks {
+		DrawDiskSelectorOverlay(g, m.volumes, m.diskSelected, th)
+	} else if m.showHelp {
+		DrawHelpOverlay(g, th)
+	}
+
+	return g
+}
+
+func (m *Model) buildRowsAndSlices() ([]ProcRow, []RAMSlice, uint64, int) {
+	th := m.cfg.Theme
+	palette := th.ProcColors
+	if len(palette) == 0 {
+		palette = DefaultTheme().ProcColors
+	}
+
+	var dockerNames map[string]string
+	if m.dockerCache != nil && !m.cfg.Demo {
+		dockerNames = m.dockerCache.Names()
+	}
+
+	var rows []ProcRow
+	var slices []RAMSlice
+	var otherBytes uint64
+	var otherCount int
+
+	if m.groupMode {
+		groups := grouping.BuildGroups(m.sysSnap.Processes, dockerNames, m.sortMode)
+		m.pinner.Pin(groups)
+
+		for _, grp := range groups {
+			if grp.Key == grouping.OtherLabel {
+				otherBytes = grp.MemBytes
+				otherCount = grp.Count
+				continue
+			}
+			col := th.Dim
+			colored := false
+			if grp.ColorIndex >= 0 && grp.ColorIndex < len(palette) {
+				col = palette[grp.ColorIndex]
+				colored = true
+			}
+			rows = append(rows, ProcRow{
+				PID:      grp.LeadPID,
+				Name:     grp.Key,
+				MemBytes: grp.MemBytes,
+				CPUPct:   grp.CPUPct,
+				Count:    grp.Count,
+				Color:    col,
+				Colored:  colored,
+			})
+			if colored && grp.MemBytes > 0 {
+				slices = append(slices, RAMSlice{Bytes: grp.MemBytes, Color: col})
+			}
+		}
+	} else {
+		procs := make([]sysinfo.ProcessInfo, len(m.sysSnap.Processes))
+		copy(procs, m.sysSnap.Processes)
+		sort.Slice(procs, func(i, j int) bool {
+			switch m.sortMode {
+			case grouping.SortByCPU:
+				if procs[i].CPUPct != procs[j].CPUPct {
+					return procs[i].CPUPct > procs[j].CPUPct
+				}
+				return procs[i].MemBytes > procs[j].MemBytes
+			case grouping.SortByPID:
+				return procs[i].PID < procs[j].PID
+			default:
+				if procs[i].MemBytes != procs[j].MemBytes {
+					return procs[i].MemBytes > procs[j].MemBytes
+				}
+				return procs[i].PID < procs[j].PID
+			}
+		})
+
+		// Pin colors for top processes by name+pid so colors stay stable
+		topGroups := make([]grouping.Group, 0, min(len(procs), len(palette)))
+		for i := 0; i < len(procs) && i < len(palette); i++ {
+			topGroups = append(topGroups, grouping.Group{Key: fmt.Sprintf("%s#%d", procs[i].Name, procs[i].PID), MemBytes: procs[i].MemBytes})
+		}
+		m.pinner.Pin(topGroups)
+
+		for i, p := range procs {
+			col := th.Dim
+			colored := false
+			if i < len(topGroups) && topGroups[i].ColorIndex >= 0 && topGroups[i].ColorIndex < len(palette) {
+				col = palette[topGroups[i].ColorIndex]
+				colored = true
+			}
+			rows = append(rows, ProcRow{
+				PID:      p.PID,
+				Name:     p.Name,
+				MemBytes: p.MemBytes,
+				CPUPct:   p.CPUPct,
+				Count:    1,
+				Color:    col,
+				Colored:  colored,
+			})
+			if colored && p.MemBytes > 0 {
+				slices = append(slices, RAMSlice{Bytes: p.MemBytes, Color: col})
+			} else if i >= len(palette) {
+				otherBytes += p.MemBytes
+				otherCount++
+			}
+		}
+	}
+
+	if otherBytes > 0 {
+		slices = append(slices, RAMSlice{Bytes: otherBytes, Color: th.Dim})
+	}
+	cacheBytes := m.sysSnap.Mem.FileCache
+	if cacheBytes == 0 {
+		cacheBytes = m.sysSnap.Mem.Cache
+	}
+	if cacheBytes > 0 {
+		slices = append(slices, RAMSlice{Bytes: cacheBytes, Color: th.CacheCol})
+	}
+	return rows, slices, otherBytes, otherCount
+}
+
+func (m *Model) View() string {
+	return m.RenderGrid(m.width, m.height).ToANSI(m.cfg.Theme.Mono)
+}
+
+// RenderOnce renders a single frame at the specified size (used by --once CLI flag and tests).
+func (m *Model) RenderOnce(w, h int) string {
+	return m.RenderGrid(w, h).ToANSI(m.cfg.Theme.Mono)
+}
+
+func nonEmpty(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return s
+}

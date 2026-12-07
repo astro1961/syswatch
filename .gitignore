@@ -1,5 +1,5 @@
 dist/
 *.exe
-syswatch
+/syswatch
 coverage.out
 .DS_Store
