@@ -9,8 +9,9 @@ Built in pure Go (`CGO_ENABLED=0`) with zero destructive actions: `syswatch` nev
 - **Panoramic `mem · cpu ↑ / gpu ↓` panel**:
   - **RAM 1:1 mini-square map (`▀` half-blocks) by default**, with instant toggle to a **colored half-block RAM donut** via `v`.
   - Linux `/proc/buddyinfo` physical RAM fragmentation score.
-  - **Mirrored Braille waveform** with calm single-hue luminance ramps (soft teal for `CPU ↑`, soft mauve for `GPU ↓`) — no rainbow noise.
-  - Multi-vendor GPU telemetry: NVIDIA (`nvidia-smi`), AMD (`amdgpu` sysfs), Intel (`i915`/`xe` sysfs), and Windows PDH / `nvidia-smi`.
+  - **Silicon Transistor Cascade Die (`silicon`, default)** driven by real per-core CPU utilization (`/proc/stat`) + `L3` cache-line strip & GPU SIMD shader waves, with instant toggle to the **horizontally mirrored Braille waveform (`wave`)** via `w`.
+  - Smooth pale yellow-green → pale sky-blue gradient progress bars (`CPU`, `GPU`, `Swap`, `VRAM`, `Disk Used`).
+  - Multi-vendor GPU telemetry: NVIDIA (`nvidia-smi`), AMD (`amdgpu` sysfs), Intel (`i915`/`xe` active clock sysfs), and Windows PDH / `nvidia-smi`.
 - **1:1 Color-Matched Process & Semantic Group Table (`proc`)**:
   - Each process or semantic group (project/worktree, Docker container, runtime category) shares the exact color of its RAM block/slice — no redundant legend.
   - Stable color pinning across refreshes; switch between **Semantic Groups** and **Individual PIDs** with `F6`.
@@ -27,6 +28,7 @@ Built in pure Go (`CGO_ENABLED=0`) with zero destructive actions: `syswatch` nev
 | Key | Action |
 |---|---|
 | `v` | Toggle RAM view: mini-square map ↔ half-block donut |
+| `w` | Toggle CPU/GPU panel: silicon transistor cascade ↔ Braille waveform |
 | `F2` / `d` | Select monitored disk volume |
 | `F3` / `m` | Toggle Disk Map ↔ Top Fragmented Files table |
 | `F5` / `s` | Cycle sort order (`↓ MEM` → `↓ CPU` → `↑ PID`) |
@@ -63,6 +65,7 @@ make build
 | `--disk` | auto (`/`, `C:\`) | Volume device or mount point to monitor |
 | `--scan-root` | user home on volume | Directory root scanned for physical extents |
 | `--ram-view` | `map` | Initial RAM visual: `map` or `donut` |
+| `--graph` | `silicon` | Initial CPU/GPU visual: `silicon` (transistor cascade) or `wave` (Braille histogram) |
 | `--theme` | auto (`btop` theme) | Path to a `btop` `.theme` file |
 | `--mono` | `false` | Disable ANSI colors (monochrome shade glyphs) |
 | `--demo` | `false` | Animated synthetic telemetry |

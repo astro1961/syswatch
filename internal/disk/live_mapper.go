@@ -13,13 +13,13 @@ import (
 )
 
 const (
-	maxScanFiles   = 250000
+	maxScanFiles   = 80000
 	maxWatchDirs   = 200
 	liveFlashTTL   = 2500 * time.Millisecond
-	scanWorkers    = 8
+	scanWorkers    = 2
 	minTrackSize   = 4096      // minimum for single-file live fsnotify updates
-	bfsMinFileSize = 32 * 1024 // bulk volume scan prioritizes files >= 32 KiB (>98% of disk bytes)
-	rebuildMinStep = 250 * time.Millisecond
+	bfsMinFileSize = 64 * 1024 // bulk volume scan prioritizes files >= 64 KiB (>96% of disk bytes, low CPU)
+	rebuildMinStep = 1000 * time.Millisecond
 )
 
 type fileEntry struct {

@@ -80,11 +80,11 @@ func readIntelSysfs() (Stats, bool) {
 		if err != nil || !strings.EqualFold(vendor, "0x8086") {
 			continue
 		}
-		// Classic i915 paths or newer xe/gt0 paths
+		// Prefer actual hardware frequency (gt_act_freq_mhz) over sticky requested frequency (gt_cur_freq_mhz)
 		cur, okCur := firstFloat(
-			filepath.Join(card, "gt_cur_freq_mhz"),
 			filepath.Join(card, "gt_act_freq_mhz"),
 			filepath.Join(card, "gt/gt0/rps_act_freq_mhz"),
+			filepath.Join(card, "gt_cur_freq_mhz"),
 			filepath.Join(card, "gt/gt0/rps_cur_freq_mhz"),
 		)
 		maxF, okMax := firstFloat(

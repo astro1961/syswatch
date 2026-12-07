@@ -37,7 +37,7 @@ type Config struct {
 type tickMsg time.Time
 type animTickMsg time.Time
 
-const animInterval = 85 * time.Millisecond
+const animInterval = 160 * time.Millisecond
 
 type sampleMsg struct {
 	sys  sysinfo.Snapshot
@@ -86,6 +86,13 @@ type Model struct {
 	procScroll   int
 	diskSelected int
 	demoZoom     int
+
+	// Cached process/group rows & RAM slices (recomputed only on 1s telemetry tick or sort/mode change, never on 6 FPS anim ticks)
+	cachedRows       []ProcRow
+	cachedSlices     []RAMSlice
+	cachedOtherBytes uint64
+	cachedOtherCount int
+	rowsDirty        bool
 }
 
 // NewModel initializes the read-only telemetry collectors and TUI state.
@@ -115,6 +122,7 @@ func NewModel(cfg Config) *Model {
 		sortMode:  grouping.SortByMem,
 		pinner:    grouping.NewColorPinner(len(cfg.Theme.ProcColors)),
 		demoZoom:  1,
+		rowsDirty: true,
 	}
 
 	if cfg.Demo {
@@ -261,6 +269,7 @@ func (m *Model) sampleOnce() {
 	}
 	if snap, err := m.sysCol.Collect(); err == nil {
 		m.sysSnap = snap
+		m.rowsDirty = true
 	}
 	m.gpuStats = m.gpuCol.Collect()
 	m.ioStats = m.ioTracker.Sample()
@@ -369,6 +378,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case sampleMsg:
 		if msg.sys.Mem.Total > 0 || len(msg.sys.Processes) > 0 {
 			m.sysSnap = msg.sys
+			m.rowsDirty = true
 		}
 		m.gpuStats = msg.gpu
 		m.ioStats = msg.io
@@ -447,10 +457,12 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.sortMode = (m.sortMode + 1) % 3
 		m.procSelected = 0
 		m.procScroll = 0
+		m.rowsDirty = true
 	case "f6", "g":
 		m.groupMode = !m.groupMode
 		m.procSelected = 0
 		m.procScroll = 0
+		m.rowsDirty = true
 	case "v":
 		if m.ramView == RAMViewMap {
 			m.ramView = RAMViewDonut
@@ -563,8 +575,12 @@ func (m *Model) RenderGrid(w, h int) *Grid {
 	rightX := leftW
 	rightW := w - leftW
 
-	// Build process/group rows & RAM slices with 1:1 color binding
-	procRows, ramSlices, otherBytes, otherCount := m.buildRowsAndSlices()
+	// Use cached process/group rows & RAM slices (rebuilt only on telemetry updates or sort/mode toggles)
+	if m.rowsDirty {
+		m.cachedRows, m.cachedSlices, m.cachedOtherBytes, m.cachedOtherCount = m.buildRowsAndSlices()
+		m.rowsDirty = false
+	}
+	procRows, ramSlices, otherBytes, otherCount := m.cachedRows, m.cachedSlices, m.cachedOtherBytes, m.cachedOtherCount
 	if m.procSelected >= len(procRows) && len(procRows) > 0 {
 		m.procSelected = len(procRows) - 1
 	}
