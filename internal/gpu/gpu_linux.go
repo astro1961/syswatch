@@ -3,19 +3,43 @@
 package gpu
 
 import (
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
-type linuxCollector struct {
-	nv nvidiaProbe
+type intelProbe struct {
+	mu sync.Mutex
+
+	// Tier 1: Intel i915 PMU rcs0-busy via perf_event_open (exact btop / intel_gpu_top parity when cap_perfmon is available)
+	pmuTried  bool
+	pmuFD     int
+	prevPMUNs uint64
+	prevPMUAt time.Time
+	hasPrevPM bool
+
+	// Tier 2: Unprivileged hardware RC6 sleep residency counter (/sys/class/drm/card*/power/rc6_residency_ms)
+	prevRC6Ms uint64
+	prevRC6At time.Time
+	hasPrevRC bool
 }
 
-// NewCollector returns a Linux multi-vendor GPU telemetry collector (NVIDIA -> AMD sysfs -> Intel sysfs).
+type linuxCollector struct {
+	nv    nvidiaProbe
+	intel intelProbe
+}
+
+// NewCollector returns a Linux multi-vendor GPU telemetry collector (NVIDIA -> AMD sysfs -> Intel PMU/RC6/sysfs).
 func NewCollector() Collector {
-	return &linuxCollector{}
+	return &linuxCollector{
+		intel: intelProbe{pmuFD: -1},
+	}
 }
 
 func (c *linuxCollector) Collect() Stats {
@@ -25,7 +49,7 @@ func (c *linuxCollector) Collect() Stats {
 	if st, ok := readAMDSysfs(); ok {
 		return st
 	}
-	if st, ok := readIntelSysfs(); ok {
+	if st, ok := c.intel.collect(); ok {
 		return st
 	}
 	return Stats{Available: false, Name: "N/A"}
@@ -69,7 +93,145 @@ func readAMDSysfs() (Stats, bool) {
 	return Stats{}, false
 }
 
-func readIntelSysfs() (Stats, bool) {
+func (p *intelProbe) initPMULocked() {
+	if p.pmuTried {
+		return
+	}
+	p.pmuTried = true
+	p.pmuFD = -1
+
+	typeStr, err := readTrimmed("/sys/devices/i915/type")
+	if err != nil {
+		return
+	}
+	pmuType, err := strconv.ParseUint(typeStr, 10, 32)
+	if err != nil {
+		return
+	}
+	cfg := uint64(0) // default rcs0-busy config=0x0
+	if evStr, err := readTrimmed("/sys/devices/i915/events/rcs0-busy"); err == nil {
+		if strings.HasPrefix(evStr, "config=") {
+			if v, err := strconv.ParseUint(strings.TrimPrefix(evStr, "config="), 0, 64); err == nil {
+				cfg = v
+			}
+		}
+	}
+
+	attr := &unix.PerfEventAttr{
+		Type:   uint32(pmuType),
+		Size:   unix.PERF_ATTR_SIZE_VER0,
+		Config: cfg,
+	}
+	fd, err := unix.PerfEventOpen(attr, -1, 0, -1, unix.PERF_FLAG_FD_CLOEXEC)
+	if err != nil {
+		return
+	}
+	p.pmuFD = fd
+}
+
+func (p *intelProbe) readPMUBusyLocked() (float64, bool) {
+	p.initPMULocked()
+	if p.pmuFD < 0 {
+		return 0, false
+	}
+	readVal := func() (uint64, bool) {
+		var buf [8]byte
+		n, err := unix.Read(p.pmuFD, buf[:])
+		if err != nil || n != 8 {
+			return 0, false
+		}
+		return binary.LittleEndian.Uint64(buf[:]), true
+	}
+
+	now := time.Now()
+	val, ok := readVal()
+	if !ok {
+		return 0, false
+	}
+	if !p.hasPrevPM {
+		// Brief baseline sample so frame 1 (--once) gets a live reading
+		time.Sleep(80 * time.Millisecond)
+		now2 := time.Now()
+		val2, ok2 := readVal()
+		if !ok2 {
+			p.prevPMUNs = val
+			p.prevPMUAt = now
+			p.hasPrevPM = true
+			return 0, true
+		}
+		dtNs := float64(now2.Sub(now).Nanoseconds())
+		p.prevPMUNs = val2
+		p.prevPMUAt = now2
+		p.hasPrevPM = true
+		if dtNs > 0 && val2 >= val {
+			return clampFloat(100.0*float64(val2-val)/dtNs, 0, 100), true
+		}
+		return 0, true
+	}
+
+	dtNs := float64(now.Sub(p.prevPMUAt).Nanoseconds())
+	var util float64
+	if dtNs > 0 && val >= p.prevPMUNs {
+		util = clampFloat(100.0*float64(val-p.prevPMUNs)/dtNs, 0, 100)
+	}
+	p.prevPMUNs = val
+	p.prevPMUAt = now
+	return util, true
+}
+
+func (p *intelProbe) readRC6AwakeLocked(card string) (float64, bool) {
+	rc6Paths := []string{
+		filepath.Join(card, "power", "rc6_residency_ms"),
+		filepath.Join(card, "gt", "gt0", "rc6_residency_ms"),
+	}
+	var rc6Path string
+	var curMs uint64
+	for _, rp := range rc6Paths {
+		if v, ok := readUintFile(rp); ok {
+			rc6Path = rp
+			curMs = v
+			break
+		}
+	}
+	if rc6Path == "" {
+		return 0, false
+	}
+
+	now := time.Now()
+	if !p.hasPrevRC {
+		time.Sleep(80 * time.Millisecond)
+		now2 := time.Now()
+		cur2, ok2 := readUintFile(rc6Path)
+		if !ok2 {
+			p.prevRC6Ms = curMs
+			p.prevRC6At = now
+			p.hasPrevRC = true
+			return 0, false
+		}
+		dtMs := float64(now2.Sub(now).Microseconds()) / 1000.0
+		p.prevRC6Ms = cur2
+		p.prevRC6At = now2
+		p.hasPrevRC = true
+		if dtMs > 1 && cur2 >= curMs {
+			return clampFloat(100.0*(1.0-float64(cur2-curMs)/dtMs), 0, 100), true
+		}
+		return 0, true
+	}
+
+	dtMs := float64(now.Sub(p.prevRC6At).Microseconds()) / 1000.0
+	var awake float64
+	if dtMs > 1 && curMs >= p.prevRC6Ms {
+		awake = clampFloat(100.0*(1.0-float64(curMs-p.prevRC6Ms)/dtMs), 0, 100)
+	}
+	p.prevRC6Ms = curMs
+	p.prevRC6At = now
+	return awake, true
+}
+
+func (p *intelProbe) collect() (Stats, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	cards, _ := filepath.Glob("/sys/class/drm/card[0-9]*")
 	for _, card := range cards {
 		if strings.Contains(filepath.Base(card), "-") {
@@ -100,13 +262,25 @@ func readIntelSysfs() (Stats, bool) {
 		if !okCur {
 			continue
 		}
-		// Estimate utilization from dynamic frequency scaling ratio when hardware busy% isn't exposed
+
+		// Tier 1: Exact hardware i915 PMU rcs0-busy (matches btop / intel_gpu_top 1:1 when cap_perfmon is granted)
 		var util float64
-		if okMax && maxF > minF {
+		if pmuUtil, ok := p.readPMUBusyLocked(); ok {
+			util = pmuUtil
+		} else if awakePct, ok := p.readRC6AwakeLocked(card); ok {
+			// Tier 2: Frequency-scaled RC6 active time (unprivileged hardware counter; accurate across idle & load)
+			freqScale := 1.0
+			if okMax && maxF > 0 {
+				freqScale = clampFloat(cur/maxF, 0.15, 1.0)
+			}
+			util = clampFloat(awakePct*freqScale, 0, 100)
+		} else if okMax && maxF > minF {
+			// Tier 3: Pure dynamic frequency ratio fallback
 			util = clampFloat(100.0*(cur-minF)/(maxF-minF), 0, 100)
 		} else if okMax && maxF > 0 {
 			util = clampFloat(100.0*cur/maxF, 0, 100)
 		}
+
 		temp, hasTemp, power, hasPow := readCardHwmon(dev)
 		return Stats{
 			Available: true,
@@ -133,8 +307,11 @@ func readCardHwmon(dev string) (temp float64, hasTemp bool, power float64, hasPo
 			}
 		}
 		if !hasPow {
-			if p, ok := readFloatFile(filepath.Join(hw, "power1_average")); ok && p > 0 {
-				power = p / 1_000_000.0
+			if uw, ok := readFloatFile(filepath.Join(hw, "power1_average")); ok && uw > 0 {
+				power = uw / 1_000_000.0
+				hasPow = true
+			} else if uw, ok := readFloatFile(filepath.Join(hw, "power1_input")); ok && uw > 0 {
+				power = uw / 1_000_000.0
 				hasPow = true
 			}
 		}

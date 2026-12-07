@@ -210,12 +210,16 @@ func ParseMemInfo(content string) (MemStats, error) {
 	if total > free+cache {
 		used = total - free - cache
 	}
-	inUse := used + shmem
-	if inUse > total {
-		inUse = total
-	}
 	avail := vals["MemAvailable"]
-	if avail == 0 {
+	var inUse uint64
+	if avail > 0 && total >= avail {
+		// Match modern Linux `btop` / `free -h` semantics: Used = MemTotal - MemAvailable
+		inUse = total - avail
+	} else {
+		inUse = used + shmem
+		if inUse > total {
+			inUse = total
+		}
 		avail = free + fileCache
 	}
 	swapTotal := vals["SwapTotal"]
@@ -299,8 +303,8 @@ func ParseCPUStat(content string) (busy uint64, total uint64, cores int, err err
 	for _, line := range lines {
 		if strings.HasPrefix(line, "cpu ") {
 			fields := strings.Fields(line)[1:]
-			limit := min(8, len(fields))
-			var ticks [8]uint64
+			limit := min(10, len(fields))
+			var ticks [10]uint64
 			for i := 0; i < limit; i++ {
 				v, _ := strconv.ParseUint(fields[i], 10, 64)
 				ticks[i] = v
@@ -357,8 +361,8 @@ func parseCPUTickLine(line string) (busy uint64, total uint64) {
 		return 0, 0
 	}
 	vals := fields[1:]
-	limit := min(8, len(vals))
-	var ticks [8]uint64
+	limit := min(10, len(vals))
+	var ticks [10]uint64
 	for i := 0; i < limit; i++ {
 		v, _ := strconv.ParseUint(vals[i], 10, 64)
 		ticks[i] = v

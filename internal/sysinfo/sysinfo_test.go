@@ -34,8 +34,8 @@ SwapFree:        7000000 kB
 	if m.Used != (16384000-2000000-4500000)*1024 {
 		t.Fatalf("used mismatch: %d", m.Used)
 	}
-	if m.InUse != m.Used+m.Shmem {
-		t.Fatalf("in_use mismatch: got %d want %d", m.InUse, m.Used+m.Shmem)
+	if m.InUse != m.Total-m.Available {
+		t.Fatalf("in_use mismatch: got %d want %d (MemTotal - MemAvailable)", m.InUse, m.Total-m.Available)
 	}
 	if m.SwapUsed != 1192000*1024 {
 		t.Fatalf("swap used mismatch: %d", m.SwapUsed)

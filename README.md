@@ -11,7 +11,7 @@ Built in pure Go (`CGO_ENABLED=0`) with zero destructive actions: `syswatch` nev
   - Linux `/proc/buddyinfo` physical RAM fragmentation score.
   - **Silicon Transistor Cascade Die (`silicon`, default)** driven by real per-core CPU utilization (`/proc/stat`) + `L3` cache-line strip & GPU SIMD shader waves, with instant toggle to the **horizontally mirrored Braille waveform (`wave`)** via `w`.
   - Smooth pale yellow-green → pale sky-blue gradient progress bars (`CPU`, `GPU`, `Swap`, `VRAM`, `Disk Used`).
-  - Multi-vendor GPU telemetry: NVIDIA (`nvidia-smi`), AMD (`amdgpu` sysfs), Intel (`i915`/`xe` active clock sysfs), and Windows PDH / `nvidia-smi`.
+  - Multi-vendor GPU telemetry: NVIDIA (`nvidia-smi`), AMD (`amdgpu` sysfs), Intel (`i915` PMU `rcs0-busy` matching `btop`/`intel_gpu_top` when `cap_perfmon` is granted, with unprivileged `rc6_residency_ms × freq` fallback), and Windows PDH / `nvidia-smi`.
 - **1:1 Color-Matched Process & Semantic Group Table (`proc`)**:
   - Each process or semantic group (project/worktree, Docker container, runtime category) shares the exact color of its RAM block/slice — no redundant legend.
   - Stable color pinning across refreshes; switch between **Semantic Groups** and **Individual PIDs** with `F6`.
