@@ -59,6 +59,15 @@ func (c *windowsCollector) Collect() Stats {
 	return c.collectPDH()
 }
 
+func (c *windowsCollector) Close() error {
+	if c.pdhReady && c.query != 0 {
+		procPdhCloseQuery.Call(c.query)
+		c.query = 0
+		c.pdhReady = false
+	}
+	return nil
+}
+
 func (c *windowsCollector) initPDH() bool {
 	if c.pdhReady {
 		return true
@@ -106,6 +115,7 @@ func (c *windowsCollector) collectPDH() Stats {
 		Available: true,
 		Name:      name,
 		UtilPct:   clampFloat(utilSum, 0, 100),
+		HasUtil:   true,
 	}
 	if c.vramTotal > 0 {
 		st.VRAMUsed = vramUsed

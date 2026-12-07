@@ -81,6 +81,7 @@ type Model struct {
 	topFragsMode bool
 	showHelp     bool
 	showDisks    bool
+	collecting   bool
 
 	procSelected int
 	procScroll   int
@@ -178,13 +179,36 @@ func (m *Model) seedSilicon(steps int) {
 		h = 34
 	}
 	waveW, halfH := m.computeGraphDims(w, h)
-	gpuUtil := 0.0
-	if m.gpuStats.Available {
-		gpuUtil = m.gpuStats.UtilPct
-	}
+	gpuUtil := m.gpuVisualPct()
 	for i := 0; i < steps; i++ {
 		m.silicon.Step(waveW, halfH, m.sysSnap.CPU.PerCorePct, m.sysSnap.CPU.UsagePct, gpuUtil, m.sysSnap.CPU.Cores)
 	}
+}
+
+func (m *Model) gpuVisualPct() float64 {
+	if !m.gpuStats.Available {
+		return 0
+	}
+	if m.gpuStats.HasUtil {
+		return m.gpuStats.UtilPct
+	}
+	if m.gpuStats.HasGTAwake {
+		return m.gpuStats.GTAwakePct
+	}
+	return 0
+}
+
+type metaToggler interface {
+	SetNeedMeta(bool)
+}
+
+func hasAnyContainer(procs []sysinfo.ProcessInfo) bool {
+	for i := range procs {
+		if procs[i].ContainerID != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Model) computeGraphDims(w, h int) (waveW, halfH int) {
@@ -245,10 +269,13 @@ func (m *Model) computeGraphDims(w, h int) (waveW, halfH int) {
 	return waveW, halfH
 }
 
-// Close releases background watchers and goroutines cleanly.
+// Close releases background watchers, GPU PMU handles, and goroutines cleanly.
 func (m *Model) Close() {
 	if m.mapper != nil {
 		m.mapper.Stop()
+	}
+	if m.gpuCol != nil {
+		_ = m.gpuCol.Close()
 	}
 	if m.cancel != nil {
 		m.cancel()
@@ -270,6 +297,9 @@ func (m *Model) sampleOnce() {
 	if snap, err := m.sysCol.Collect(); err == nil {
 		m.sysSnap = snap
 		m.rowsDirty = true
+		if m.dockerCache != nil && m.groupMode && hasAnyContainer(snap.Processes) {
+			m.dockerCache.RefreshAsync()
+		}
 	}
 	m.gpuStats = m.gpuCol.Collect()
 	m.ioStats = m.ioTracker.Sample()
@@ -284,11 +314,7 @@ func (m *Model) sampleOnce() {
 	if m.mapper != nil {
 		m.diskSnap = m.mapper.Snapshot()
 	}
-	gpuUtil := 0.0
-	if m.gpuStats.Available {
-		gpuUtil = m.gpuStats.UtilPct / 100.0
-	}
-	m.pushHistory(m.sysSnap.CPU.UsagePct/100.0, gpuUtil)
+	m.pushHistory(m.sysSnap.CPU.UsagePct/100.0, m.gpuVisualPct()/100.0)
 }
 
 func (m *Model) pushHistory(cpuVal, gpuVal float64) {
@@ -321,7 +347,7 @@ func (m *Model) animTickCmd() tea.Cmd {
 	})
 }
 
-func (m *Model) collectAsyncCmd() tea.Cmd {
+func (m *Model) collectAsyncCmd(wantDocker bool) tea.Cmd {
 	return func() tea.Msg {
 		if m.cfg.Demo {
 			s, g, d, io := m.demoGen.Next()
@@ -331,6 +357,9 @@ func (m *Model) collectAsyncCmd() tea.Cmd {
 		var out sampleMsg
 		if s, err := m.sysCol.Collect(); err == nil {
 			out.sys = s
+			if m.dockerCache != nil && wantDocker && hasAnyContainer(s.Processes) {
+				m.dockerCache.RefreshAsync()
+			}
 		}
 		out.gpu = m.gpuCol.Collect()
 		out.io = m.ioTracker.Sample()
@@ -361,21 +390,23 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tickMsg:
-		return m, tea.Batch(m.collectAsyncCmd(), m.tickCmd())
+		// Keep at most one telemetry collection in flight so slow polls (e.g. nvidia-smi) never overlap
+		if m.collecting {
+			return m, m.tickCmd()
+		}
+		m.collecting = true
+		return m, tea.Batch(m.collectAsyncCmd(m.groupMode), m.tickCmd())
 
 	case animTickMsg:
 		if m.graphMode != GraphSilicon {
 			return m, nil
 		}
 		waveW, halfH := m.computeGraphDims(m.width, m.height)
-		gpuUtil := 0.0
-		if m.gpuStats.Available {
-			gpuUtil = m.gpuStats.UtilPct
-		}
-		m.silicon.Step(waveW, halfH, m.sysSnap.CPU.PerCorePct, m.sysSnap.CPU.UsagePct, gpuUtil, m.sysSnap.CPU.Cores)
+		m.silicon.Step(waveW, halfH, m.sysSnap.CPU.PerCorePct, m.sysSnap.CPU.UsagePct, m.gpuVisualPct(), m.sysSnap.CPU.Cores)
 		return m, m.animTickCmd()
 
 	case sampleMsg:
+		m.collecting = false
 		if msg.sys.Mem.Total > 0 || len(msg.sys.Processes) > 0 {
 			m.sysSnap = msg.sys
 			m.rowsDirty = true
@@ -388,11 +419,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(msg.disk.Cells) > 0 || msg.disk.Volume.TotalBytes > 0 {
 			m.diskSnap = msg.disk
 		}
-		gpuUtil := 0.0
-		if m.gpuStats.Available {
-			gpuUtil = m.gpuStats.UtilPct / 100.0
-		}
-		m.pushHistory(m.sysSnap.CPU.UsagePct/100.0, gpuUtil)
+		m.pushHistory(m.sysSnap.CPU.UsagePct/100.0, m.gpuVisualPct()/100.0)
 		return m, nil
 
 	case tea.KeyMsg:
@@ -460,6 +487,9 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.rowsDirty = true
 	case "f6", "g":
 		m.groupMode = !m.groupMode
+		if mt, ok := m.sysCol.(metaToggler); ok {
+			mt.SetNeedMeta(m.groupMode)
+		}
 		m.procSelected = 0
 		m.procScroll = 0
 		m.rowsDirty = true
@@ -730,21 +760,41 @@ func (m *Model) RenderGrid(w, h int) *Grid {
 	g.PutRune(divX, r1, '│', th.Div, false)
 	g.PutRune(divX, r2, '│', th.Div, false)
 
-	// Right: GPU footer (calm single mauve accent + pale yellow-green -> pale blue gradient bar)
+	// Right: GPU footer (honest Render busy% via PMU or N/A + independent GT awake%)
 	gx := panelRightX
 	g.Put(gx, r1, "■", th.GPUHi, true)
-	g.Put(gx+2, r1, "GPU ", th.Text, true)
+	gpuHdr := "GPU "
+	if m.gpuStats.Available && m.gpuStats.HasUtil && m.gpuStats.UtilLabel != "" {
+		gpuHdr = "GPU " + m.gpuStats.UtilLabel + " "
+	}
+	g.Put(gx+2, r1, gpuHdr, th.Text, true)
+	gmx := gx + 2 + len(gpuHdr)
 	if m.gpuStats.Available {
-		g.Put(gx+6, r1, fmt.Sprintf("%3.0f%%", m.gpuStats.UtilPct), th.GPUHi, true)
-		gmx := gx + 11
-		if !m.gpuStats.HasVRAM && gmx+10 < w-9 {
-			DrawGradientBar(g, gmx, r1, 8, m.gpuStats.UtilPct/100.0, th)
-			gmx += 10
+		if m.gpuStats.HasUtil {
+			g.Put(gmx, r1, fmt.Sprintf("%3.0f%%", m.gpuStats.UtilPct), th.GPUHi, true)
+			gmx += 5
+			if !m.gpuStats.HasVRAM && gmx+10 < w-9 {
+				DrawGradientBar(g, gmx, r1, 8, m.gpuStats.UtilPct/100.0, th)
+				gmx += 10
+			}
+		} else {
+			g.Put(gmx, r1, "N/A", th.Dim, false)
+			gmx += 5
 		}
 		if m.gpuStats.FreqMHz > 0 && gmx+10 < w-9 {
 			fs := fmt.Sprintf("%d MHz", m.gpuStats.FreqMHz)
 			g.Put(gmx, r1, fs, th.Subtext, false)
 			gmx += len(fs) + 2
+		}
+		if !m.gpuStats.HasUtil && m.gpuStats.HasGTAwake && gmx+14 < w-9 {
+			g.Put(gmx, r1, "GT awake ", th.Dim, false)
+			aw := fmt.Sprintf("%2.0f%%", m.gpuStats.GTAwakePct)
+			g.Put(gmx+9, r1, aw, th.GPUHi, false)
+			gmx += 9 + len(aw) + 1
+			if gmx+10 < w-9 {
+				DrawGradientBar(g, gmx, r1, 8, m.gpuStats.GTAwakePct/100.0, th)
+				gmx += 10
+			}
 		}
 		if m.gpuStats.HasTemp && gmx+7 < w-9 {
 			ts := fmt.Sprintf("%.0f°C", m.gpuStats.TempC)
@@ -766,7 +816,7 @@ func (m *Model) RenderGrid(w, h int) *Grid {
 			g.Put(gmx, r1, fmt.Sprintf("%.0fW", m.gpuStats.PowerW), th.Subtext, false)
 		}
 	} else {
-		g.Put(gx+6, r1, "N/A", th.Dim, false)
+		g.Put(gmx, r1, "N/A", th.Dim, false)
 	}
 	if w-8 > gx+12 {
 		if m.graphMode == GraphSilicon {
@@ -874,8 +924,9 @@ func (m *Model) buildRowsAndSlices() ([]ProcRow, []RAMSlice, uint64, int) {
 	}
 
 	var dockerNames map[string]string
-	if m.dockerCache != nil && !m.cfg.Demo {
-		dockerNames = m.dockerCache.Names()
+	if m.dockerCache != nil && !m.cfg.Demo && m.groupMode {
+		// Strictly non-blocking read of last ready container name map
+		dockerNames = m.dockerCache.CachedNames()
 	}
 
 	var rows []ProcRow

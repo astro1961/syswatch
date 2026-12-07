@@ -11,7 +11,7 @@ func TestParseNvidiaSMI(t *testing.T) {
 	if !st.Available || st.Vendor != "NVIDIA" || st.Name != "RTX 4070" {
 		t.Fatalf("unexpected identity: %+v", st)
 	}
-	if st.UtilPct != 68 || st.FreqMHz != 1950 || !st.HasTemp || st.TempC != 61 || !st.HasPower {
+	if !st.HasUtil || st.UtilPct != 68 || st.FreqMHz != 1950 || !st.HasTemp || st.TempC != 61 || !st.HasPower {
 		t.Fatalf("unexpected metrics: %+v", st)
 	}
 	if !st.HasVRAM || st.VRAMUsed == 0 || st.VRAMTotal <= st.VRAMUsed {

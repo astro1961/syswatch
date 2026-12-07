@@ -77,3 +77,55 @@ cpu1 50 10 40 400 25 5 3 0 0 0
 		t.Fatal("ratio mismatch")
 	}
 }
+
+func TestParseCPUStatGuestNotDoubleCounted(t *testing.T) {
+	// Linux already includes guest (50) inside user (50) and guest_nice (10) inside nice (10).
+	// Total must be 50+10+0+50+0+0+0+0 = 110 (busy=60), NOT 170 (busy=120).
+	sample := `cpu  50 10 0 50 0 0 0 0 50 10
+cpu0 50 10 0 50 0 0 0 0 50 10
+`
+	busy, total, cores, err := ParseCPUStat(sample)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if cores != 1 {
+		t.Fatalf("expected 1 core, got %d", cores)
+	}
+	if busy != 60 || total != 110 {
+		t.Fatalf("guest double-counted: got busy=%d total=%d, want busy=60 total=110", busy, total)
+	}
+
+	// Simple 50 guest + 50 idle -> exact 50%
+	sample2 := "cpu  50 0 0 50 0 0 0 0 50 0\n"
+	b2, t2, _, err := ParseCPUStat(sample2)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if b2 != 50 || t2 != 100 {
+		t.Fatalf("expected 50/100 (50%%), got %d/%d", b2, t2)
+	}
+}
+
+func TestParseProcStat(t *testing.T) {
+	// Include spaces and nested parentheses in comm
+	line := "1234 (Web Content (1)) S 1 1234 1234 0 -1 4194304 100 0 0 0 120 30 0 0 20 0 14 0 987654 104857600 2500 18446744073709551615\n"
+	ps, ok := ParseProcStat(line)
+	if !ok {
+		t.Fatal("expected valid /proc/pid/stat parse")
+	}
+	if ps.comm != "Web Content (1)" {
+		t.Fatalf("unexpected comm: %q", ps.comm)
+	}
+	if ps.jiffies != 150 {
+		t.Fatalf("expected jiffies=150, got %d", ps.jiffies)
+	}
+	if ps.threads != 14 {
+		t.Fatalf("expected threads=14, got %d", ps.threads)
+	}
+	if ps.startTime != 987654 {
+		t.Fatalf("expected startTime=987654, got %d", ps.startTime)
+	}
+	if ps.rssPages != 2500 {
+		t.Fatalf("expected rssPages=2500, got %d", ps.rssPages)
+	}
+}

@@ -52,7 +52,7 @@ func ParseNvidiaSMI(raw string) (Stats, bool) {
 			continue
 		}
 		name := shortenGPUName(strings.TrimSpace(parts[0]))
-		util, _ := parseFloatNA(parts[1])
+		util, okUtil := parseFloatNA(parts[1])
 		clk, _ := parseFloatNA(parts[2])
 		memUsedMB, okUsed := parseFloatNA(parts[3])
 		memTotalMB, okTot := parseFloatNA(parts[4])
@@ -64,6 +64,7 @@ func ParseNvidiaSMI(raw string) (Stats, bool) {
 			Vendor:    "NVIDIA",
 			Name:      name,
 			UtilPct:   clampFloat(util, 0, 100),
+			HasUtil:   okUtil,
 			FreqMHz:   int(clk),
 			TempC:     temp,
 			HasTemp:   okTemp,

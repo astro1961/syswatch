@@ -15,34 +15,61 @@ import (
 	"time"
 )
 
-var (
-	dockerCgroupRe = regexp.MustCompile(`docker[-/]([0-9a-f]{64})`)
-	vmRSSRe        = regexp.MustCompile(`(?m)^VmRSS:\s+(\d+)`)
-	threadsRe      = regexp.MustCompile(`(?m)^Threads:\s+(\d+)`)
-)
+const procMetaTTL = 15 * time.Second
+
+var dockerCgroupRe = regexp.MustCompile(`docker[-/]([0-9a-f]{64})`)
 
 type coreTicks struct {
 	busy  uint64
 	total uint64
 }
 
+type procKey struct {
+	pid       int
+	startTime uint64
+}
+
+type procMeta struct {
+	args        string
+	cwd         string
+	containerID string
+	updatedAt   time.Time
+}
+
 type linuxCollector struct {
 	mu           sync.Mutex
 	host         HostInfo
+	pageSize     uint64
+	needMeta     bool
 	prevCPUBusy  uint64
 	prevCPUTotal uint64
 	prevCores    []coreTicks
 	hasPrevCPU   bool
-	prevProcTime map[int]uint64
+	prevProcTime map[procKey]uint64
+	metaCache    map[procKey]procMeta
 	prevSampleAt time.Time
 }
 
 // NewCollector returns a Linux /proc and /sys telemetry collector.
 func NewCollector() Collector {
+	ps := uint64(os.Getpagesize())
+	if ps == 0 {
+		ps = 4096
+	}
 	return &linuxCollector{
 		host:         detectHostInfoLinux(),
-		prevProcTime: make(map[int]uint64),
+		pageSize:     ps,
+		needMeta:     true,
+		prevProcTime: make(map[procKey]uint64, 256),
+		metaCache:    make(map[procKey]procMeta, 256),
 	}
+}
+
+// SetNeedMeta toggles whether per-process cmdline/cgroup/cwd metadata is refreshed for semantic grouping.
+func (c *linuxCollector) SetNeedMeta(enabled bool) {
+	c.mu.Lock()
+	c.needMeta = enabled
+	c.mu.Unlock()
 }
 
 func (c *linuxCollector) Collect() (Snapshot, error) {
@@ -67,27 +94,17 @@ func (c *linuxCollector) Collect() (Snapshot, error) {
 	if cores == 0 {
 		cores = runtime.NumCPU()
 	}
+
+	// Non-blocking delta: first Collect() establishes baseline without sleeping;
+	// subsequent Collect() calls (or --once's Refresh()) compute exact deltas.
 	var usagePct float64
 	var deltaTotal uint64
 	var perCorePct []float64
-	if c.hasPrevCPU && total > c.prevCPUTotal {
+	if c.hasPrevCPU && total > c.prevCPUTotal && busy >= c.prevCPUBusy {
 		deltaTotal = total - c.prevCPUTotal
 		deltaBusy := busy - c.prevCPUBusy
 		usagePct = 100.0 * float64(deltaBusy) / float64(deltaTotal)
 		perCorePct = computePerCorePct(c.prevCores, coreCur)
-	} else {
-		// Short initial baseline sample so the first frame isn't always 0%
-		time.Sleep(120 * time.Millisecond)
-		b2, t2, c2, err2 := readCPUStatFullLinux()
-		if err2 == nil && t2 > total {
-			deltaTotal = t2 - total
-			usagePct = 100.0 * float64(b2-busy) / float64(deltaTotal)
-			perCorePct = computePerCorePct(coreCur, c2)
-			busy, total, coreCur = b2, t2, c2
-			if len(coreCur) > 0 {
-				cores = len(coreCur)
-			}
-		}
 	}
 	c.prevCPUBusy = busy
 	c.prevCPUTotal = total
@@ -111,8 +128,11 @@ func (c *linuxCollector) Collect() (Snapshot, error) {
 		Uptime:     readUptimeLinux(),
 	}
 
-	procs, totalThreads, nextProcTimes := readProcessesLinux(c.prevProcTime, deltaTotal, cores)
+	procs, totalThreads, nextProcTimes, nextMeta := readProcessesLinux(
+		c.prevProcTime, c.metaCache, deltaTotal, cores, c.pageSize, c.needMeta, now,
+	)
 	c.prevProcTime = nextProcTimes
+	c.metaCache = nextMeta
 	c.prevSampleAt = now
 
 	return Snapshot{
@@ -249,35 +269,28 @@ func readMemInfoLinux() (MemStats, error) {
 	return ParseMemInfo(string(b))
 }
 
-// ParseBuddyInfoFrag computes a real physical memory fragmentation score (0..100%)
-// from Linux /proc/buddyinfo: percentage of free pages trapped in small orders (0..3, <=32KB).
+// ParseBuddyInfoFrag computes a physical RAM fragmentation score (0..100%) from /proc/buddyinfo.
+// Higher percentage means more free memory is trapped in small non-contiguous page orders (< order 3 = 32 KiB).
 func ParseBuddyInfoFrag(content string) (float64, bool) {
-	var totalPages uint64
-	var smallPages uint64
+	var totalPages, smallPages uint64
 	for _, line := range strings.Split(content, "\n") {
-		if !strings.Contains(line, "zone") {
+		if !strings.HasPrefix(line, "Node ") {
 			continue
 		}
 		fields := strings.Fields(line)
-		// Format: Node 0, zone Normal n0 n1 n2 ...
-		zIdx := -1
-		for i, f := range fields {
-			if f == "zone" && i+1 < len(fields) {
-				zIdx = i + 2
-				break
-			}
-		}
-		if zIdx < 0 || zIdx >= len(fields) {
+		// Format: Node <n>, zone <Name> <ord0> <ord1> ... <ord10>
+		if len(fields) < 6 {
 			continue
 		}
-		for order, f := range fields[zIdx:] {
-			cnt, err := strconv.ParseUint(f, 10, 64)
+		orderVals := fields[4:]
+		for order, s := range orderVals {
+			cnt, err := strconv.ParseUint(s, 10, 64)
 			if err != nil {
 				continue
 			}
 			pages := cnt << uint(order)
 			totalPages += pages
-			if order <= 3 {
+			if order < 3 {
 				smallPages += pages
 			}
 		}
@@ -297,32 +310,14 @@ func readBuddyFragPctLinux() (float64, bool) {
 }
 
 // ParseCPUStat parses aggregate busy/total jiffies and core count from /proc/stat.
+// Delegates to the unified parser that sums only the first 8 columns (Linux already
+// includes guest in user and guest_nice in nice).
 func ParseCPUStat(content string) (busy uint64, total uint64, cores int, err error) {
-	lines := strings.Split(content, "\n")
-	var found bool
-	for _, line := range lines {
-		if strings.HasPrefix(line, "cpu ") {
-			fields := strings.Fields(line)[1:]
-			limit := min(10, len(fields))
-			var ticks [10]uint64
-			for i := 0; i < limit; i++ {
-				v, _ := strconv.ParseUint(fields[i], 10, 64)
-				ticks[i] = v
-				total += v
-			}
-			// idle = ticks[3], iowait = ticks[4]
-			idle := ticks[3] + ticks[4]
-			if total > idle {
-				busy = total - idle
-			}
-			found = true
-		} else if len(line) > 3 && strings.HasPrefix(line, "cpu") && line[3] >= '0' && line[3] <= '9' {
-			cores++
-		}
+	busy, total, coreCur, err := parseCPUStatFull(content)
+	if err != nil {
+		return 0, 0, 0, err
 	}
-	if !found {
-		return 0, 0, 0, fmt.Errorf("missing cpu line in /proc/stat")
-	}
+	cores = len(coreCur)
 	if cores == 0 {
 		cores = runtime.NumCPU()
 	}
@@ -355,14 +350,18 @@ func parseCPUStatFull(content string) (busy uint64, total uint64, cores []coreTi
 	return busy, total, cores, nil
 }
 
+// parseCPUTickLine sums only the first 8 Linux /proc/stat columns:
+// user, nice, system, idle, iowait, irq, softirq, steal.
+// Columns 9-10 (guest, guest_nice) are intentionally excluded because Linux
+// already includes guest inside user and guest_nice inside nice.
 func parseCPUTickLine(line string) (busy uint64, total uint64) {
 	fields := strings.Fields(line)
 	if len(fields) < 5 {
 		return 0, 0
 	}
 	vals := fields[1:]
-	limit := min(10, len(vals))
-	var ticks [10]uint64
+	limit := min(8, len(vals))
+	var ticks [8]uint64
 	for i := 0; i < limit; i++ {
 		v, _ := strconv.ParseUint(vals[i], 10, 64)
 		ticks[i] = v
@@ -391,7 +390,6 @@ func computePerCorePct(prev, cur []coreTicks) []float64 {
 }
 
 func readCPUFreqGHzLinux() float64 {
-	// Prefer average scaling_cur_freq from sysfs
 	matches, _ := filepath.Glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq")
 	var sum float64
 	var n int
@@ -409,7 +407,6 @@ func readCPUFreqGHzLinux() float64 {
 	if n > 0 {
 		return sum / float64(n)
 	}
-	// Fallback to /proc/cpuinfo cpu MHz
 	if data, err := os.ReadFile("/proc/cpuinfo"); err == nil {
 		for _, line := range strings.Split(string(data), "\n") {
 			if strings.HasPrefix(line, "cpu MHz") {
@@ -429,7 +426,6 @@ func readCPUFreqGHzLinux() float64 {
 }
 
 func readCPUTempLinux() (float64, bool) {
-	// Prefer coretemp / k10temp / zenpower hwmon sensors
 	hwmons, _ := filepath.Glob("/sys/class/hwmon/hwmon*")
 	for _, dir := range hwmons {
 		nameB, err := os.ReadFile(filepath.Join(dir, "name"))
@@ -445,7 +441,6 @@ func readCPUTempLinux() (float64, bool) {
 			}
 		}
 	}
-	// Fallback to thermal_zone*
 	zones, _ := filepath.Glob("/sys/class/thermal/thermal_zone*")
 	for _, z := range zones {
 		typeB, _ := os.ReadFile(filepath.Join(z, "type"))
@@ -492,13 +487,69 @@ func readUptimeLinux() time.Duration {
 	return time.Duration(sec * float64(time.Second))
 }
 
-func readProcessesLinux(prevTimes map[int]uint64, deltaTotal uint64, cores int) ([]ProcessInfo, int, map[int]uint64) {
+type parsedProcStat struct {
+	comm      string
+	jiffies   uint64
+	threads   int
+	startTime uint64
+	rssPages  uint64
+}
+
+// ParseProcStat extracts comm, utime+stime jiffies, thread count, starttime, and RSS pages
+// from a single /proc/<pid>/stat read (avoiding separate /status and /comm reads).
+func ParseProcStat(raw string) (parsedProcStat, bool) {
+	lp := strings.IndexByte(raw, '(')
+	rp := strings.LastIndexByte(raw, ')')
+	if lp < 0 || rp <= lp || rp+2 >= len(raw) {
+		return parsedProcStat{}, false
+	}
+	comm := raw[lp+1 : rp]
+	fields := strings.Fields(raw[rp+2:])
+	// After ") ", fields[0] is state (field 3):
+	// utime(14)=11, stime(15)=12, num_threads(20)=17, starttime(22)=19, rss(24)=21.
+	if len(fields) < 22 {
+		return parsedProcStat{}, false
+	}
+	utime, err1 := strconv.ParseUint(fields[11], 10, 64)
+	stime, err2 := strconv.ParseUint(fields[12], 10, 64)
+	if err1 != nil || err2 != nil {
+		return parsedProcStat{}, false
+	}
+	threads, _ := strconv.Atoi(fields[17])
+	if threads < 1 {
+		threads = 1
+	}
+	startTime, _ := strconv.ParseUint(fields[19], 10, 64)
+	rssSigned, _ := strconv.ParseInt(fields[21], 10, 64)
+	var rssPages uint64
+	if rssSigned > 0 {
+		rssPages = uint64(rssSigned)
+	}
+	return parsedProcStat{
+		comm:      comm,
+		jiffies:   utime + stime,
+		threads:   threads,
+		startTime: startTime,
+		rssPages:  rssPages,
+	}, true
+}
+
+func readProcessesLinux(
+	prevTimes map[procKey]uint64,
+	prevMeta map[procKey]procMeta,
+	deltaTotal uint64,
+	cores int,
+	pageSize uint64,
+	needMeta bool,
+	now time.Time,
+) ([]ProcessInfo, int, map[procKey]uint64, map[procKey]procMeta) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return nil, 0, prevTimes
+		return nil, 0, prevTimes, prevMeta
 	}
 	me := os.Getpid()
-	nextTimes := make(map[int]uint64, len(entries))
+	nextTimes := make(map[procKey]uint64, len(entries))
+	nextMeta := make(map[procKey]procMeta, len(prevMeta))
 	procs := make([]ProcessInfo, 0, 256)
 	totalThreads := 0
 
@@ -511,85 +562,70 @@ func readProcessesLinux(prevTimes map[int]uint64, deltaTotal uint64, cores int) 
 			continue
 		}
 		pdir := "/proc/" + e.Name()
-		statusB, err := os.ReadFile(pdir + "/status")
+		statB, err := os.ReadFile(pdir + "/stat")
 		if err != nil {
 			continue
 		}
-		threads := 1
-		if tm := threadsRe.FindSubmatch(statusB); tm != nil {
-			if tv, err := strconv.Atoi(string(tm[1])); err == nil && tv > 0 {
-				threads = tv
-			}
-		}
-		totalThreads += threads
-
-		rm := vmRSSRe.FindSubmatch(statusB)
-		if rm == nil {
+		ps, ok := ParseProcStat(string(statB))
+		if !ok {
 			continue
 		}
-		rssKB, err := strconv.ParseUint(string(rm[1]), 10, 64)
-		if err != nil || rssKB == 0 {
+		totalThreads += ps.threads
+
+		if ps.rssPages == 0 {
 			continue
 		}
 
-		commB, _ := os.ReadFile(pdir + "/comm")
-		comm := strings.TrimSpace(string(commB))
-		cmdB, _ := os.ReadFile(pdir + "/cmdline")
-		args := strings.TrimSpace(string(bytes.ReplaceAll(cmdB, []byte{0}, []byte{' '})))
-		if args == "" {
-			args = comm
-		}
-		cgB, _ := os.ReadFile(pdir + "/cgroup")
-		var cid string
-		if m := dockerCgroupRe.FindSubmatch(cgB); m != nil {
-			cid = string(m[1])
-		}
-		cwd, _ := os.Readlink(pdir + "/cwd")
+		key := procKey{pid: pid, startTime: ps.startTime}
+		nextTimes[key] = ps.jiffies
 
 		var cpuPct float64
-		if pt, ok := readProcJiffiesLinux(pdir + "/stat"); ok {
-			nextTimes[pid] = pt
-			if prev, had := prevTimes[pid]; had && deltaTotal > 0 && pt >= prev {
-				cpuPct = 100.0 * float64(pt-prev) / float64(deltaTotal) * float64(cores)
+		if prev, had := prevTimes[key]; had && deltaTotal > 0 && ps.jiffies >= prev {
+			cpuPct = 100.0 * float64(ps.jiffies-prev) / float64(deltaTotal) * float64(cores)
+		}
+
+		meta, haveMeta := prevMeta[key]
+		if needMeta && (!haveMeta || now.Sub(meta.updatedAt) >= procMetaTTL) {
+			cmdB, _ := os.ReadFile(pdir + "/cmdline")
+			args := strings.TrimSpace(string(bytes.ReplaceAll(cmdB, []byte{0}, []byte{' '})))
+			if args == "" {
+				args = ps.comm
 			}
+			cgB, _ := os.ReadFile(pdir + "/cgroup")
+			var cid string
+			if m := dockerCgroupRe.FindSubmatch(cgB); m != nil {
+				cid = string(m[1])
+			}
+			cwd, _ := os.Readlink(pdir + "/cwd")
+			meta = procMeta{
+				args:        args,
+				cwd:         cwd,
+				containerID: cid,
+				updatedAt:   now,
+			}
+			haveMeta = true
+		}
+		if haveMeta {
+			nextMeta[key] = meta
+		}
+
+		args := meta.args
+		if args == "" {
+			args = ps.comm
 		}
 
 		procs = append(procs, ProcessInfo{
 			PID:         pid,
-			Name:        comm,
+			Name:        ps.comm,
 			Args:        args,
-			CWD:         cwd,
-			ContainerID: cid,
-			MemBytes:    rssKB * 1024,
+			CWD:         meta.cwd,
+			ContainerID: meta.containerID,
+			MemBytes:    ps.rssPages * pageSize,
 			CPUPct:      cpuPct,
-			Threads:     threads,
+			Threads:     ps.threads,
 		})
 	}
-	return procs, totalThreads, nextTimes
-}
-
-func readProcJiffiesLinux(statPath string) (uint64, bool) {
-	b, err := os.ReadFile(statPath)
-	if err != nil {
-		return 0, false
-	}
-	// comm is wrapped in parentheses and may contain spaces; skip to last ')'
-	s := string(b)
-	rp := strings.LastIndex(s, ")")
-	if rp < 0 || rp+2 >= len(s) {
-		return 0, false
-	}
-	fields := strings.Fields(s[rp+2:])
-	// After ") ", field[0] is state (field 3), so utime (14) = fields[11], stime (15) = fields[12]
-	if len(fields) < 13 {
-		return 0, false
-	}
-	utime, err1 := strconv.ParseUint(fields[11], 10, 64)
-	stime, err2 := strconv.ParseUint(fields[12], 10, 64)
-	if err1 != nil || err2 != nil {
-		return 0, false
-	}
-	return utime + stime, true
+	return procs, totalThreads, nextTimes, nextMeta
 }
 
 func clamp(v, lo, hi float64) float64 {

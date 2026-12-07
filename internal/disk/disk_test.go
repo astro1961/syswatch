@@ -114,6 +114,18 @@ func TestLiveMapperRealFileAndZoom(t *testing.T) {
 		t.Fatalf("expected zoom 1, got %d", z)
 	}
 
+	// Prime cache after zoom change, then verify UpdateVolumeStats with same TotalBytes does not mark dirty
+	_ = m.Snapshot()
+	vol2 := vol
+	vol2.UsedBytes += 1024 * 1024
+	m.UpdateVolumeStats(vol2)
+	if m.dirty {
+		t.Fatalf("expected dirty=false when only UsedBytes changed")
+	}
+	if m.Snapshot().Volume.UsedBytes != vol2.UsedBytes {
+		t.Fatalf("expected updated UsedBytes=%d, got %d", vol2.UsedBytes, m.Snapshot().Volume.UsedBytes)
+	}
+
 	// Remove file and verify incremental cleanup
 	_ = os.Remove(p)
 	if err := m.ScanFile(p, false); err != nil {

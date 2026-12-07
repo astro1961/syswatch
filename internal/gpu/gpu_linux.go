@@ -17,14 +17,16 @@ import (
 type intelProbe struct {
 	mu sync.Mutex
 
-	// Tier 1: Intel i915 PMU rcs0-busy via perf_event_open (exact btop / intel_gpu_top parity when cap_perfmon is available)
+	// Card-bound Intel i915 PMU rcs0-busy via perf_event_open (Render busy %)
+	pmuCard   string
 	pmuTried  bool
 	pmuFD     int
 	prevPMUNs uint64
 	prevPMUAt time.Time
 	hasPrevPM bool
 
-	// Tier 2: Unprivileged hardware RC6 sleep residency counter (/sys/class/drm/card*/power/rc6_residency_ms)
+	// Independent hardware RC6 non-sleep residency counter (GT awake %)
+	rc6Card   string
 	prevRC6Ms uint64
 	prevRC6At time.Time
 	hasPrevRC bool
@@ -55,6 +57,10 @@ func (c *linuxCollector) Collect() Stats {
 	return Stats{Available: false, Name: "N/A"}
 }
 
+func (c *linuxCollector) Close() error {
+	return c.intel.close()
+}
+
 func readAMDSysfs() (Stats, bool) {
 	cards, _ := filepath.Glob("/sys/class/drm/card[0-9]*")
 	for _, card := range cards {
@@ -78,6 +84,7 @@ func readAMDSysfs() (Stats, bool) {
 			Vendor:    "AMD",
 			Name:      "AMD GPU",
 			UtilPct:   clampFloat(util, 0, 100),
+			HasUtil:   okUtil,
 			TempC:     temp,
 			HasTemp:   hasTemp,
 			PowerW:    power,
@@ -93,14 +100,72 @@ func readAMDSysfs() (Stats, bool) {
 	return Stats{}, false
 }
 
-func (p *intelProbe) initPMULocked() {
-	if p.pmuTried {
+func (p *intelProbe) close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pmuFD >= 0 {
+		err := unix.Close(p.pmuFD)
+		p.pmuFD = -1
+		p.hasPrevPM = false
+		return err
+	}
+	return nil
+}
+
+// resolveIntelPMUDir locates the sysfs PMU directory bound to the specific DRM card's PCI device.
+func resolveIntelPMUDir(card string, intelCardCount int) string {
+	devLink := filepath.Join(card, "device")
+	if resolved, err := filepath.EvalSymlinks(devLink); err == nil {
+		pciAddr := filepath.Base(resolved) // e.g. "0000:00:02.0"
+		if pciAddr != "" {
+			// Modern Linux names per-adapter i915 PMUs as /sys/devices/i915_0000_00_02.0
+			specific := filepath.Join("/sys/devices", "i915_"+strings.ReplaceAll(pciAddr, ":", "_"))
+			if _, err := os.Stat(filepath.Join(specific, "type")); err == nil {
+				return specific
+			}
+		}
+	}
+	// Classic single-adapter PMU path /sys/devices/i915 is safe only when a single Intel card exists
+	if intelCardCount == 1 {
+		if _, err := os.Stat("/sys/devices/i915/type"); err == nil {
+			return "/sys/devices/i915"
+		}
+	}
+	return ""
+}
+
+// parseFirstCPU parses a Linux sysfs cpumask string (e.g. "0", "2-7", "4,8") and returns the first valid CPU ID.
+func parseFirstCPU(mask string) int {
+	mask = strings.TrimSpace(mask)
+	if mask == "" {
+		return 0
+	}
+	if idx := strings.IndexAny(mask, ",-"); idx != -1 {
+		mask = mask[:idx]
+	}
+	if cpu, err := strconv.Atoi(strings.TrimSpace(mask)); err == nil && cpu >= 0 {
+		return cpu
+	}
+	return 0
+}
+
+func (p *intelProbe) ensurePMULocked(card string, intelCardCount int) {
+	if p.pmuCard == card && p.pmuTried {
 		return
 	}
+	if p.pmuFD >= 0 {
+		_ = unix.Close(p.pmuFD)
+		p.pmuFD = -1
+		p.hasPrevPM = false
+	}
+	p.pmuCard = card
 	p.pmuTried = true
-	p.pmuFD = -1
 
-	typeStr, err := readTrimmed("/sys/devices/i915/type")
+	pmuDir := resolveIntelPMUDir(card, intelCardCount)
+	if pmuDir == "" {
+		return
+	}
+	typeStr, err := readTrimmed(filepath.Join(pmuDir, "type"))
 	if err != nil {
 		return
 	}
@@ -108,13 +173,22 @@ func (p *intelProbe) initPMULocked() {
 	if err != nil {
 		return
 	}
-	cfg := uint64(0) // default rcs0-busy config=0x0
-	if evStr, err := readTrimmed("/sys/devices/i915/events/rcs0-busy"); err == nil {
-		if strings.HasPrefix(evStr, "config=") {
-			if v, err := strconv.ParseUint(strings.TrimPrefix(evStr, "config="), 0, 64); err == nil {
-				cfg = v
-			}
+	evStr, err := readTrimmed(filepath.Join(pmuDir, "events", "rcs0-busy"))
+	if err != nil {
+		return
+	}
+	cfg := uint64(0)
+	if strings.HasPrefix(evStr, "config=") {
+		v, err := strconv.ParseUint(strings.TrimPrefix(evStr, "config="), 0, 64)
+		if err != nil {
+			return
 		}
+		cfg = v
+	}
+
+	cpuID := 0
+	if mask, err := readTrimmed(filepath.Join(pmuDir, "cpumask")); err == nil {
+		cpuID = parseFirstCPU(mask)
 	}
 
 	attr := &unix.PerfEventAttr{
@@ -122,179 +196,142 @@ func (p *intelProbe) initPMULocked() {
 		Size:   unix.PERF_ATTR_SIZE_VER0,
 		Config: cfg,
 	}
-	fd, err := unix.PerfEventOpen(attr, -1, 0, -1, unix.PERF_FLAG_FD_CLOEXEC)
+	fd, err := unix.PerfEventOpen(attr, -1, cpuID, -1, unix.PERF_FLAG_FD_CLOEXEC)
 	if err != nil {
 		return
 	}
 	p.pmuFD = fd
 }
 
-func (p *intelProbe) readPMUBusyLocked() (float64, bool) {
-	p.initPMULocked()
+// readPMUBusyLocked reads non-blocking delta of Intel i915 rcs0-busy (Render engine busy %).
+// First call records the baseline and returns hasVal=false; subsequent calls compute exact deltas.
+func (p *intelProbe) readPMUBusyLocked(card string, intelCardCount int) (util float64, hasVal bool) {
+	p.ensurePMULocked(card, intelCardCount)
 	if p.pmuFD < 0 {
 		return 0, false
 	}
-	readVal := func() (uint64, bool) {
-		var buf [8]byte
-		n, err := unix.Read(p.pmuFD, buf[:])
-		if err != nil || n != 8 {
-			return 0, false
-		}
-		return binary.LittleEndian.Uint64(buf[:]), true
-	}
-
-	now := time.Now()
-	val, ok := readVal()
-	if !ok {
+	var buf [8]byte
+	n, err := unix.Read(p.pmuFD, buf[:])
+	if err != nil || n != 8 {
 		return 0, false
 	}
+	val := binary.LittleEndian.Uint64(buf[:])
+	now := time.Now()
 	if !p.hasPrevPM {
-		// Brief baseline sample so frame 1 (--once) gets a live reading
-		time.Sleep(80 * time.Millisecond)
-		now2 := time.Now()
-		val2, ok2 := readVal()
-		if !ok2 {
-			p.prevPMUNs = val
-			p.prevPMUAt = now
-			p.hasPrevPM = true
-			return 0, true
-		}
-		dtNs := float64(now2.Sub(now).Nanoseconds())
-		p.prevPMUNs = val2
-		p.prevPMUAt = now2
+		p.prevPMUNs = val
+		p.prevPMUAt = now
 		p.hasPrevPM = true
-		if dtNs > 0 && val2 >= val {
-			return clampFloat(100.0*float64(val2-val)/dtNs, 0, 100), true
-		}
-		return 0, true
+		return 0, false
 	}
-
 	dtNs := float64(now.Sub(p.prevPMUAt).Nanoseconds())
-	var util float64
 	if dtNs > 0 && val >= p.prevPMUNs {
 		util = clampFloat(100.0*float64(val-p.prevPMUNs)/dtNs, 0, 100)
+		hasVal = true
 	}
 	p.prevPMUNs = val
 	p.prevPMUAt = now
-	return util, true
+	return util, hasVal
 }
 
-func (p *intelProbe) readRC6AwakeLocked(card string) (float64, bool) {
+// readRC6AwakeLocked reads non-blocking delta of hardware RC6 non-sleep residency (GT awake %).
+// First call records the baseline and returns hasVal=false; subsequent calls compute exact deltas.
+func (p *intelProbe) readRC6AwakeLocked(card string) (awake float64, hasVal bool) {
+	if p.rc6Card != card {
+		p.rc6Card = card
+		p.hasPrevRC = false
+	}
 	rc6Paths := []string{
 		filepath.Join(card, "power", "rc6_residency_ms"),
 		filepath.Join(card, "gt", "gt0", "rc6_residency_ms"),
 	}
-	var rc6Path string
 	var curMs uint64
+	var found bool
 	for _, rp := range rc6Paths {
 		if v, ok := readUintFile(rp); ok {
-			rc6Path = rp
 			curMs = v
+			found = true
 			break
 		}
 	}
-	if rc6Path == "" {
+	if !found {
 		return 0, false
 	}
-
 	now := time.Now()
 	if !p.hasPrevRC {
-		time.Sleep(80 * time.Millisecond)
-		now2 := time.Now()
-		cur2, ok2 := readUintFile(rc6Path)
-		if !ok2 {
-			p.prevRC6Ms = curMs
-			p.prevRC6At = now
-			p.hasPrevRC = true
-			return 0, false
-		}
-		dtMs := float64(now2.Sub(now).Microseconds()) / 1000.0
-		p.prevRC6Ms = cur2
-		p.prevRC6At = now2
+		p.prevRC6Ms = curMs
+		p.prevRC6At = now
 		p.hasPrevRC = true
-		if dtMs > 1 && cur2 >= curMs {
-			return clampFloat(100.0*(1.0-float64(cur2-curMs)/dtMs), 0, 100), true
-		}
-		return 0, true
+		return 0, false
 	}
-
 	dtMs := float64(now.Sub(p.prevRC6At).Microseconds()) / 1000.0
-	var awake float64
 	if dtMs > 1 && curMs >= p.prevRC6Ms {
 		awake = clampFloat(100.0*(1.0-float64(curMs-p.prevRC6Ms)/dtMs), 0, 100)
+		hasVal = true
 	}
 	p.prevRC6Ms = curMs
 	p.prevRC6At = now
-	return awake, true
+	return awake, hasVal
 }
 
 func (p *intelProbe) collect() (Stats, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	cards, _ := filepath.Glob("/sys/class/drm/card[0-9]*")
-	for _, card := range cards {
+	allCards, _ := filepath.Glob("/sys/class/drm/card[0-9]*")
+	var intelCards []string
+	for _, card := range allCards {
 		if strings.Contains(filepath.Base(card), "-") {
 			continue
 		}
-		dev := filepath.Join(card, "device")
-		vendor, err := readTrimmed(filepath.Join(dev, "vendor"))
-		if err != nil || !strings.EqualFold(vendor, "0x8086") {
-			continue
+		vendor, err := readTrimmed(filepath.Join(card, "device", "vendor"))
+		if err == nil && strings.EqualFold(vendor, "0x8086") {
+			intelCards = append(intelCards, card)
 		}
-		// Prefer actual hardware frequency (gt_act_freq_mhz) over sticky requested frequency (gt_cur_freq_mhz)
-		cur, okCur := firstFloat(
-			filepath.Join(card, "gt_act_freq_mhz"),
-			filepath.Join(card, "gt/gt0/rps_act_freq_mhz"),
-			filepath.Join(card, "gt_cur_freq_mhz"),
-			filepath.Join(card, "gt/gt0/rps_cur_freq_mhz"),
-		)
-		maxF, okMax := firstFloat(
-			filepath.Join(card, "gt_max_freq_mhz"),
-			filepath.Join(card, "gt_RP0_freq_mhz"),
-			filepath.Join(card, "gt/gt0/rps_max_freq_mhz"),
-		)
-		minF, _ := firstFloat(
-			filepath.Join(card, "gt_min_freq_mhz"),
-			filepath.Join(card, "gt_RPn_freq_mhz"),
-			filepath.Join(card, "gt/gt0/rps_min_freq_mhz"),
-		)
-		if !okCur {
-			continue
-		}
-
-		// Tier 1: Exact hardware i915 PMU rcs0-busy (matches btop / intel_gpu_top 1:1 when cap_perfmon is granted)
-		var util float64
-		if pmuUtil, ok := p.readPMUBusyLocked(); ok {
-			util = pmuUtil
-		} else if awakePct, ok := p.readRC6AwakeLocked(card); ok {
-			// Tier 2: Frequency-scaled RC6 active time (unprivileged hardware counter; accurate across idle & load)
-			freqScale := 1.0
-			if okMax && maxF > 0 {
-				freqScale = clampFloat(cur/maxF, 0.15, 1.0)
-			}
-			util = clampFloat(awakePct*freqScale, 0, 100)
-		} else if okMax && maxF > minF {
-			// Tier 3: Pure dynamic frequency ratio fallback
-			util = clampFloat(100.0*(cur-minF)/(maxF-minF), 0, 100)
-		} else if okMax && maxF > 0 {
-			util = clampFloat(100.0*cur/maxF, 0, 100)
-		}
-
-		temp, hasTemp, power, hasPow := readCardHwmon(dev)
-		return Stats{
-			Available: true,
-			Vendor:    "Intel",
-			Name:      "Intel iGPU",
-			UtilPct:   util,
-			FreqMHz:   int(cur),
-			TempC:     temp,
-			HasTemp:   hasTemp,
-			PowerW:    power,
-			HasPower:  hasPow,
-		}, true
 	}
-	return Stats{}, false
+	if len(intelCards) == 0 {
+		return Stats{}, false
+	}
+
+	card := intelCards[0]
+	dev := filepath.Join(card, "device")
+
+	// Read real current hardware clock in MHz (no min/max heuristic scaling)
+	curFreq, okCur := firstFloat(
+		filepath.Join(card, "gt_act_freq_mhz"),
+		filepath.Join(card, "gt/gt0/rps_act_freq_mhz"),
+		filepath.Join(card, "gt_cur_freq_mhz"),
+		filepath.Join(card, "gt/gt0/rps_cur_freq_mhz"),
+	)
+
+	// Genuine Render engine busy% strictly from Intel i915 PMU rcs0-busy (no blended fallback)
+	util, hasUtil := p.readPMUBusyLocked(card, len(intelCards))
+
+	// Independently expose hardware RC6 non-sleep residency as "GT awake"
+	gtAwake, hasGTAwake := p.readRC6AwakeLocked(card)
+
+	if !okCur && !hasUtil && !hasGTAwake {
+		return Stats{}, false
+	}
+
+	temp, hasTemp, power, hasPow := readCardHwmon(dev)
+	st := Stats{
+		Available:  true,
+		Vendor:     "Intel",
+		Name:       "Intel iGPU",
+		UtilPct:    util,
+		HasUtil:    hasUtil,
+		GTAwakePct: gtAwake,
+		HasGTAwake: hasGTAwake,
+		FreqMHz:    int(curFreq),
+		TempC:      temp,
+		HasTemp:    hasTemp,
+		PowerW:     power,
+		HasPower:   hasPow,
+	}
+	if hasUtil {
+		st.UtilLabel = "Render"
+	}
+	return st, true
 }
 
 func readCardHwmon(dev string) (temp float64, hasTemp bool, power float64, hasPow bool) {

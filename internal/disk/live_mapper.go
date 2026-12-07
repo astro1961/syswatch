@@ -1,6 +1,7 @@
 package disk
 
 import (
+	"container/heap"
 	"context"
 	"math"
 	"os"
@@ -171,12 +172,19 @@ func (m *LiveMapper) ZoomOut() int {
 	return z
 }
 
-// UpdateVolumeStats updates used/free space metrics without resetting scanned extents.
+// UpdateVolumeStats updates used/free space metrics without invalidating the physical extent cache.
+// Only a change in TotalBytes triggers a map rebuild (since bucket span depends on volume capacity).
 func (m *LiveMapper) UpdateVolumeStats(vol Volume) {
 	m.mu.Lock()
 	if m.vol.MountPoint == vol.MountPoint {
-		m.vol = vol
-		m.dirty = true
+		if m.vol != vol {
+			totalChanged := m.vol.TotalBytes != vol.TotalBytes
+			m.vol = vol
+			m.cachedSnap.Volume = vol
+			if totalChanged {
+				m.dirty = true
+			}
+		}
 	}
 	m.mu.Unlock()
 }
@@ -472,7 +480,7 @@ func (m *LiveMapper) rebuildLocked(now time.Time) FragSnapshot {
 	var fragFiles int
 	anyLive := false
 
-	top := make([]FileFragInfo, 0, MaxTopFragmented+1)
+	topHeap := make(fragMinHeap, 0, MaxTopFragmented)
 
 	for path, fe := range m.files {
 		snap.TotalFiles++
@@ -480,11 +488,17 @@ func (m *LiveMapper) rebuildLocked(now time.Time) FragSnapshot {
 		if fe.fragments > 1 {
 			fragFiles++
 			snap.TotalFragments += fe.fragments - 1
-			top = append(top, FileFragInfo{
+			item := FileFragInfo{
 				Path:      path,
 				SizeBytes: fe.size,
 				Fragments: fe.fragments,
-			})
+			}
+			if len(topHeap) < MaxTopFragmented {
+				heap.Push(&topHeap, item)
+			} else if fragBetter(item, topHeap[0]) {
+				topHeap[0] = item
+				heap.Fix(&topHeap, 0)
+			}
 		}
 		if now.Before(fe.liveUntil) {
 			anyLive = true
@@ -632,14 +646,9 @@ func (m *LiveMapper) rebuildLocked(now time.Time) FragSnapshot {
 		}
 	}
 
-	sort.Slice(top, func(i, j int) bool {
-		if top[i].Fragments != top[j].Fragments {
-			return top[i].Fragments > top[j].Fragments
-		}
-		return top[i].SizeBytes > top[j].SizeBytes
-	})
-	if len(top) > MaxTopFragmented {
-		top = top[:MaxTopFragmented]
+	top := make([]FileFragInfo, len(topHeap))
+	for i := len(top) - 1; i >= 0; i-- {
+		top[i] = heap.Pop(&topHeap).(FileFragInfo)
 	}
 
 	snap.FragmentedFiles = fragFiles
@@ -652,4 +661,27 @@ func (m *LiveMapper) rebuildLocked(now time.Time) FragSnapshot {
 	snap.LargestExtentBytes = largestExtent
 	snap.TopFragmented = top
 	return snap
+}
+
+// fragBetter reports whether a ranks above b in the Top Fragmented Files table.
+func fragBetter(a, b FileFragInfo) bool {
+	if a.Fragments != b.Fragments {
+		return a.Fragments > b.Fragments
+	}
+	return a.SizeBytes > b.SizeBytes
+}
+
+// fragMinHeap keeps the worst element at index 0 so tracking top-K files runs in O(F log K).
+type fragMinHeap []FileFragInfo
+
+func (h fragMinHeap) Len() int           { return len(h) }
+func (h fragMinHeap) Less(i, j int) bool { return fragBetter(h[j], h[i]) } // min-heap by rank
+func (h fragMinHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *fragMinHeap) Push(x any)        { *h = append(*h, x.(FileFragInfo)) }
+func (h *fragMinHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
 }
