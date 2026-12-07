@@ -23,17 +23,21 @@ const (
 
 // Config configures the syswatch Bubble Tea TUI model.
 type Config struct {
-	Interval time.Duration
-	DiskDev  string
-	ScanRoot string
-	RAMView  RAMViewMode
-	Theme    Theme
-	Demo     bool
-	Width    int
-	Height   int
+	Interval  time.Duration
+	DiskDev   string
+	ScanRoot  string
+	RAMView   RAMViewMode
+	GraphMode GraphMode
+	Theme     Theme
+	Demo      bool
+	Width     int
+	Height    int
 }
 
 type tickMsg time.Time
+type animTickMsg time.Time
+
+const animInterval = 85 * time.Millisecond
 
 type sampleMsg struct {
 	sys  sysinfo.Snapshot
@@ -68,8 +72,10 @@ type Model struct {
 
 	cpuHist []float64
 	gpuHist []float64
+	silicon *SiliconField
 
 	ramView      RAMViewMode
+	graphMode    GraphMode
 	groupMode    bool
 	sortMode     grouping.SortMode
 	topFragsMode bool
@@ -103,6 +109,8 @@ func NewModel(cfg Config) *Model {
 		width:     w,
 		height:    h,
 		ramView:   cfg.RAMView,
+		graphMode: cfg.GraphMode,
+		silicon:   NewSiliconField(),
 		groupMode: true,
 		sortMode:  grouping.SortByMem,
 		pinner:    grouping.NewColorPinner(len(cfg.Theme.ProcColors)),
@@ -117,6 +125,7 @@ func NewModel(cfg Config) *Model {
 			m.diskSnap.Volume,
 			{Device: "/dev/nvme1n1p1", MountPoint: "/mnt/data", FSType: "ext4", TotalBytes: 1000 * 1024 * 1024 * 1024, UsedBytes: 420 * 1024 * 1024 * 1024, FreeBytes: 580 * 1024 * 1024 * 1024},
 		}
+		m.seedSilicon(12)
 		return m
 	}
 
@@ -145,7 +154,87 @@ func NewModel(cfg Config) *Model {
 
 	// Take initial synchronous sample so frame 1 is immediately populated
 	m.sampleOnce()
+	m.seedSilicon(12)
 	return m
+}
+
+func (m *Model) seedSilicon(steps int) {
+	if m.silicon == nil {
+		return
+	}
+	w, h := m.width, m.height
+	if w < 64 {
+		w = 114
+	}
+	if h < 22 {
+		h = 34
+	}
+	waveW, halfH := m.computeGraphDims(w, h)
+	gpuUtil := 0.0
+	if m.gpuStats.Available {
+		gpuUtil = m.gpuStats.UtilPct
+	}
+	for i := 0; i < steps; i++ {
+		m.silicon.Step(waveW, halfH, m.sysSnap.CPU.PerCorePct, m.sysSnap.CPU.UsagePct, gpuUtil, m.sysSnap.CPU.Cores)
+	}
+}
+
+func (m *Model) computeGraphDims(w, h int) (waveW, halfH int) {
+	topH := 15
+	if h < 26 {
+		topH = 13
+	} else if h > 36 {
+		topH = int(math.Round(float64(h) * 0.42))
+		if topH < 15 {
+			topH = 15
+		}
+		if topH > 25 {
+			topH = 25
+		}
+		if topH%2 == 0 {
+			topH--
+		}
+	}
+	halfH = (topH - 6) / 2
+	if halfH < 3 {
+		halfH = 3
+	}
+	ramRows := halfH*2 + 1
+	ramW := 22
+	if m.ramView == RAMViewDonut {
+		ramW = (ramRows+1)*2 + 2
+		maxDonutW := w/3 - 2
+		if ramW > maxDonutW {
+			ramW = maxDonutW
+		}
+		if ramW < 18 {
+			ramW = 18
+		}
+		if ramW%2 == 1 {
+			ramW--
+		}
+	} else {
+		ramW = int(math.Round(float64(w) * 0.22))
+		if ramW < 22 {
+			ramW = 22
+		}
+		if ramW > 52 {
+			ramW = 52
+		}
+		if w-ramW-8 < 42 {
+			ramW = max(18, w-50)
+		}
+	}
+	ramEnd := 3 + ramW
+	waveX := ramEnd + 2
+	if m.ramView == RAMViewDonut {
+		waveX = max(11, ramEnd-3)
+	}
+	waveW = w - 2 - waveX
+	if waveW < 8 {
+		waveW = 8
+	}
+	return waveW, halfH
 }
 
 // Close releases background watchers and goroutines cleanly.
@@ -205,12 +294,21 @@ func (m *Model) pushHistory(cpuVal, gpuVal float64) {
 }
 
 func (m *Model) Init() tea.Cmd {
+	if m.graphMode == GraphSilicon {
+		return tea.Batch(m.tickCmd(), m.animTickCmd())
+	}
 	return m.tickCmd()
 }
 
 func (m *Model) tickCmd() tea.Cmd {
 	return tea.Tick(m.cfg.Interval, func(t time.Time) tea.Msg {
 		return tickMsg(t)
+	})
+}
+
+func (m *Model) animTickCmd() tea.Cmd {
+	return tea.Tick(animInterval, func(t time.Time) tea.Msg {
+		return animTickMsg(t)
 	})
 }
 
@@ -255,6 +353,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tickMsg:
 		return m, tea.Batch(m.collectAsyncCmd(), m.tickCmd())
+
+	case animTickMsg:
+		if m.graphMode != GraphSilicon {
+			return m, nil
+		}
+		waveW, halfH := m.computeGraphDims(m.width, m.height)
+		gpuUtil := 0.0
+		if m.gpuStats.Available {
+			gpuUtil = m.gpuStats.UtilPct
+		}
+		m.silicon.Step(waveW, halfH, m.sysSnap.CPU.PerCorePct, m.sysSnap.CPU.UsagePct, gpuUtil, m.sysSnap.CPU.Cores)
+		return m, m.animTickCmd()
 
 	case sampleMsg:
 		if msg.sys.Mem.Total > 0 || len(msg.sys.Processes) > 0 {
@@ -347,6 +457,14 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		} else {
 			m.ramView = RAMViewMap
 		}
+	case "w":
+		if m.graphMode == GraphSilicon {
+			m.graphMode = GraphWave
+			return m, nil
+		}
+		m.graphMode = GraphSilicon
+		m.seedSilicon(8)
+		return m, m.animTickCmd()
 	case "+", "=":
 		if m.mapper != nil {
 			m.mapper.ZoomIn()
@@ -500,13 +618,17 @@ func (m *Model) RenderGrid(w, h int) *Grid {
 	divX := ramEnd + 1
 	panelRightX := divX + 2
 
-	// Mirrored Braille waveform starts immediately beside/hugging the RAM visual and spans full right width
+	// Mirrored CPU↑ / GPU↓ visualization: Silicon transistor cascades (default) or Braille waveform ('w')
 	waveX := ramEnd + 2
 	if m.ramView == RAMViewDonut {
 		waveX = max(ramOx+8, ramEnd-3)
 	}
 	waveW := w - 2 - waveX
-	DrawMirroredBraille(g, waveX, 3, waveW, halfH, m.cpuHist, m.gpuHist, th)
+	if m.graphMode == GraphSilicon && m.silicon != nil {
+		m.silicon.Draw(g, waveX, 3, waveW, halfH, th)
+	} else {
+		DrawMirroredBraille(g, waveX, 3, waveW, halfH, m.cpuHist, m.gpuHist, th)
+	}
 
 	// RAM visual on left side of top box (Default: 1:1 mini-square RAM map; 'v' toggles Donut)
 	ramUsed := m.sysSnap.Mem.InUse
@@ -525,37 +647,45 @@ func (m *Model) RenderGrid(w, h int) *Grid {
 		DrawRAMMap(g, ramOx, 2, ramW, ramRows, ramSlices, m.sysSnap.Mem.Total, usedPct, m.sysSnap.Mem.FragPct, m.sysSnap.Mem.HasFragPct, th)
 	}
 
-	// CPU Header line (row 2, calm single teal accent)
+	// CPU Header line (row 2, calm single teal accent + pale yellow-green -> pale blue load bar)
 	cx := panelRightX
 	g.Put(cx, 2, "■", th.CPUHi, true)
 	g.Put(cx+2, 2, "CPU ", th.Text, true)
-	cpuPctStr := fmt.Sprintf("%2.0f%%", m.sysSnap.CPU.UsagePct)
+	cpuPctStr := fmt.Sprintf("%3.0f%%", m.sysSnap.CPU.UsagePct)
 	g.Put(cx+6, 2, cpuPctStr, th.CPUHi, true)
 
 	metaX := cx + 11
+	if metaX+10 < w-10 {
+		DrawGradientBar(g, metaX, 2, 8, m.sysSnap.CPU.UsagePct/100.0, th)
+		metaX += 10
+	}
 	if m.sysSnap.CPU.FreqGHz > 0 && metaX+10 < w-9 {
 		fStr := fmt.Sprintf("%.2f GHz", m.sysSnap.CPU.FreqGHz)
 		g.Put(metaX, 2, fStr, th.Subtext, false)
-		metaX += len(fStr) + 3
+		metaX += len(fStr) + 2
 	}
 	if m.sysSnap.CPU.HasTemp && metaX+7 < w-9 {
 		tStr := fmt.Sprintf("%.0f°C", m.sysSnap.CPU.TempC)
 		g.Put(metaX, 2, tStr, th.Subtext, false)
-		metaX += len([]rune(tStr)) + 3
+		metaX += len([]rune(tStr)) + 2
 	}
 	if m.sysSnap.CPU.HasLoad && metaX+22 < w-9 {
 		g.Put(metaX, 2, "Load ", th.Dim, false)
-		g.Put(metaX+5, 2, fmt.Sprintf("%.2f  %.2f  %.2f", m.sysSnap.CPU.Load1, m.sysSnap.CPU.Load5, m.sysSnap.CPU.Load15), th.Subtext, false)
+		g.Put(metaX+5, 2, fmt.Sprintf("%.2f %.2f %.2f", m.sysSnap.CPU.Load1, m.sysSnap.CPU.Load5, m.sysSnap.CPU.Load15), th.Subtext, false)
 	}
 	if w-8 > cx+12 {
-		g.Put(w-8, 2, "100% ↑", th.Dim, false)
+		if m.graphMode == GraphSilicon {
+			g.Put(w-7, 2, "DIE ↑", th.Dim, false)
+		} else {
+			g.Put(w-8, 2, "100% ↑", th.Dim, false)
+		}
 	}
 
 	// Bottom two rows inside the unified top box
 	r1 := 1 + topH - 3
 	r2 := 1 + topH - 2
 
-	// Left: Used + Cache + Swap (scales cleanly inside ramOx..divX-1)
+	// Left: Used + Cache + Swap (with pale yellow-green -> pale blue gradient bar)
 	g.Put(ramOx, r1, "Used ", th.Dim, false)
 	uStr := FormatBytesShort(ramUsed)
 	g.Put(ramOx+5, r1, uStr, th.Text, true)
@@ -570,14 +700,12 @@ func (m *Model) RenderGrid(w, h int) *Grid {
 	g.Put(ramOx, r2, "Swap ", th.Dim, false)
 	if m.sysSnap.Mem.SwapTotal > 0 {
 		swStr := fmt.Sprintf("%s/%s ", FormatBytesShort(m.sysSnap.Mem.SwapUsed), FormatBytesShort(m.sysSnap.Mem.SwapTotal))
-		g.Put(ramOx+5, r2, swStr, th.DiskOK, false)
+		g.Put(ramOx+5, r2, swStr, th.BarMid, false)
 		barX := ramOx + 5 + len([]rune(swStr))
 		barW := divX - 1 - barX
 		if barW >= 4 {
 			swRatio := clamp01(float64(m.sysSnap.Mem.SwapUsed) / float64(m.sysSnap.Mem.SwapTotal))
-			filled := int(math.Round(swRatio * float64(barW)))
-			g.Put(barX, r2, strings.Repeat("█", filled), th.DiskOK, false)
-			g.Put(barX+filled, r2, strings.Repeat("░", barW-filled), th.Surface, false)
+			DrawGradientBar(g, barX, r2, barW, swRatio, th)
 		}
 	} else {
 		g.Put(ramOx+5, r2, "off", th.Dim, false)
@@ -586,22 +714,26 @@ func (m *Model) RenderGrid(w, h int) *Grid {
 	g.PutRune(divX, r1, '│', th.Div, false)
 	g.PutRune(divX, r2, '│', th.Div, false)
 
-	// Right: GPU footer (calm single mauve accent)
+	// Right: GPU footer (calm single mauve accent + pale yellow-green -> pale blue gradient bar)
 	gx := panelRightX
 	g.Put(gx, r1, "■", th.GPUHi, true)
 	g.Put(gx+2, r1, "GPU ", th.Text, true)
 	if m.gpuStats.Available {
-		g.Put(gx+6, r1, fmt.Sprintf("%2.0f%%", m.gpuStats.UtilPct), th.GPUHi, true)
+		g.Put(gx+6, r1, fmt.Sprintf("%3.0f%%", m.gpuStats.UtilPct), th.GPUHi, true)
 		gmx := gx + 11
+		if !m.gpuStats.HasVRAM && gmx+10 < w-9 {
+			DrawGradientBar(g, gmx, r1, 8, m.gpuStats.UtilPct/100.0, th)
+			gmx += 10
+		}
 		if m.gpuStats.FreqMHz > 0 && gmx+10 < w-9 {
 			fs := fmt.Sprintf("%d MHz", m.gpuStats.FreqMHz)
 			g.Put(gmx, r1, fs, th.Subtext, false)
-			gmx += len(fs) + 3
+			gmx += len(fs) + 2
 		}
 		if m.gpuStats.HasTemp && gmx+7 < w-9 {
 			ts := fmt.Sprintf("%.0f°C", m.gpuStats.TempC)
 			g.Put(gmx, r1, ts, th.Subtext, false)
-			gmx += len([]rune(ts)) + 3
+			gmx += len([]rune(ts)) + 2
 		}
 		if m.gpuStats.HasVRAM && m.gpuStats.VRAMTotal > 0 && gmx+22 < w-9 {
 			g.Put(gmx, r1, "VRAM ", th.Dim, false)
@@ -610,9 +742,7 @@ func (m *Model) RenderGrid(w, h int) *Grid {
 			bx := gmx + 5 + len([]rune(vs))
 			if bx+11 < w-9 {
 				vr := clamp01(float64(m.gpuStats.VRAMUsed) / float64(m.gpuStats.VRAMTotal))
-				filled := int(math.Round(vr * 10.0))
-				g.Put(bx, r1, strings.Repeat("█", filled), th.GPUHi, false)
-				g.Put(bx+filled, r1, strings.Repeat("░", 10-filled), th.Surface, false)
+				DrawGradientBar(g, bx, r1, 10, vr, th)
 				gmx = bx + 12
 			}
 		}
@@ -623,16 +753,33 @@ func (m *Model) RenderGrid(w, h int) *Grid {
 		g.Put(gx+6, r1, "N/A", th.Dim, false)
 	}
 	if w-8 > gx+12 {
-		g.Put(w-8, r1, "100% ↓", th.Dim, false)
+		if m.graphMode == GraphSilicon {
+			g.Put(w-8, r1, "SIMD ↓", th.Dim, false)
+		} else {
+			g.Put(w-8, r1, "100% ↓", th.Dim, false)
+		}
 	}
 
-	g.Put(gx, r2, "NOW", th.Dim, false)
-	histLbl := fmt.Sprintf("HISTORY: %ds", histSecs)
-	viewHint := fmt.Sprintf("RAM: %s [v]", m.ramView.String())
-	if gx+7+len(viewHint) < w-2-len(histLbl)-2 {
-		g.Put(gx+7, r2, viewHint, th.Dim, false)
+	if m.graphMode == GraphSilicon {
+		cores := m.sysSnap.CPU.Cores
+		if cores <= 0 {
+			cores = len(m.sysSnap.CPU.PerCorePct)
+		}
+		dieLbl := fmt.Sprintf("SILICON CASCADE (%dC + L3)", cores)
+		g.Put(gx, r2, dieLbl, th.Dim, false)
+		rightHint := fmt.Sprintf("RAM:%s [v] · Mode:%s [w]", m.ramView.String(), m.graphMode.String())
+		if gx+len(dieLbl)+2+len(rightHint) < w-1 {
+			g.Put(w-2-len(rightHint), r2, rightHint, th.Dim, false)
+		}
+	} else {
+		g.Put(gx, r2, "NOW", th.Dim, false)
+		histLbl := fmt.Sprintf("HISTORY: %ds", histSecs)
+		viewHint := fmt.Sprintf("RAM:%s [v] · Mode:wave [w]", m.ramView.String())
+		if gx+6+len(viewHint) < w-2-len(histLbl)-2 {
+			g.Put(gx+6, r2, viewHint, th.Dim, false)
+		}
+		g.Put(w-2-len(histLbl), r2, histLbl, th.Dim, false)
 	}
-	g.Put(w-2-len(histLbl), r2, histLbl, th.Dim, false)
 
 	// ── BOTTOM-LEFT: PROCESSES / GROUPS ──
 	DrawProcPanel(
@@ -663,6 +810,10 @@ func (m *Model) RenderGrid(w, h int) *Grid {
 	if m.groupMode {
 		grpLbl = "Groups"
 	}
+	gLbl := "Die"
+	if m.graphMode == GraphWave {
+		gLbl = "Wave"
+	}
 	hotkeys := []struct {
 		key string
 		lbl string
@@ -673,8 +824,9 @@ func (m *Model) RenderGrid(w, h int) *Grid {
 		{"F3", "Frags", th.Hi},
 		{"F5", "Sort", th.Hi},
 		{"F6", grpLbl, th.Hi},
-		{"v", "RAM:" + m.ramView.String(), th.CPUHi},
-		{"+/-", fmt.Sprintf("Zoom(%dx)", zoom), th.CPUHi},
+		{"v", "RAM", th.CPUHi},
+		{"w", gLbl, th.CPUHi},
+		{"+/-", fmt.Sprintf("%dx", zoom), th.CPUHi},
 		{"F10/q", "Quit", th.Hi},
 	}
 	for _, hk := range hotkeys {

@@ -18,6 +18,7 @@ func main() {
 		diskDev  = flag.String("disk", "", "volume device or mount point to monitor (e.g. /dev/nvme0n1p2, /, C:\\)")
 		scanRoot = flag.String("scan-root", "", "directory root to scan for real physical extents (default: home on target volume)")
 		ramView  = flag.String("ram-view", "map", "initial RAM view: map (mini-squares) or donut")
+		graph    = flag.String("graph", "silicon", "initial CPU/GPU panel: silicon (transistor cascade) or wave (Braille histogram)")
 		theme    = flag.String("theme", "", "path to a btop .theme file (auto-detects ~/.config/btop/themes/current.theme)")
 		mono     = flag.Bool("mono", false, "disable ANSI colors (plain monochrome output)")
 		demo     = flag.Bool("demo", false, "run with animated demo telemetry")
@@ -37,17 +38,22 @@ func main() {
 	if strings.EqualFold(strings.TrimSpace(*ramView), "donut") {
 		viewMode = ui.RAMViewDonut
 	}
+	graphMode := ui.GraphSilicon
+	if strings.EqualFold(strings.TrimSpace(*graph), "wave") {
+		graphMode = ui.GraphWave
+	}
 
 	th := ui.LoadTheme(*theme, *mono)
 	cfg := ui.Config{
-		Interval: *interval,
-		DiskDev:  *diskDev,
-		ScanRoot: *scanRoot,
-		RAMView:  viewMode,
-		Theme:    th,
-		Demo:     *demo,
-		Width:    *width,
-		Height:   *height,
+		Interval:  *interval,
+		DiskDev:   *diskDev,
+		ScanRoot:  *scanRoot,
+		RAMView:   viewMode,
+		GraphMode: graphMode,
+		Theme:     th,
+		Demo:      *demo,
+		Width:     *width,
+		Height:    *height,
 	}
 
 	model := ui.NewModel(cfg)

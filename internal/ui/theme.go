@@ -72,6 +72,11 @@ type Theme struct {
 	DiskFrag RGB
 	DiskLive RGB
 
+	// Loading / progress bar gradient: pale yellow-green -> pale mint -> pale sky-blue
+	BarStart RGB
+	BarMid   RGB
+	BarEnd   RGB
+
 	// RAM/Process shared 1:1 pastel palette + cache tone
 	ProcColors []RGB
 	CacheCol   RGB
@@ -100,6 +105,10 @@ func DefaultTheme() Theme {
 		DiskOK:   RGB{148, 204, 152}, // calm sage green
 		DiskFrag: RGB{224, 142, 138}, // calm muted coral-rose
 		DiskLive: RGB{137, 180, 250}, // soft blue live pulse
+
+		BarStart: RGB{222, 232, 166}, // pale yellow-green (#dee8a6)
+		BarMid:   RGB{164, 224, 204}, // pale mint-teal    (#a4e0cc)
+		BarEnd:   RGB{144, 192, 250}, // pale sky-blue     (#90c0fa)
 
 		ProcColors: []RGB{
 			{137, 180, 250}, // soft blue

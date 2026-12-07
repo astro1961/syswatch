@@ -172,6 +172,11 @@ func DrawDiskPanel(g *Grid, x, y, w, h int, snap disk.FragSnapshot, io disk.IOSt
 	px += 5
 	g.PutTrunc(px, my1, x+w-2-px, usedStr, th.Text, true)
 	px += len([]rune(usedStr))
+	if w >= 86 && px+10 < x+w-30 {
+		px++
+		DrawGradientBar(g, px, my1, 8, usedPct/100.0, th)
+		px += 8
+	}
 	if px+10 < x+w-2 {
 		g.Put(px, my1, " │ Frags ", th.Dim, false)
 		px += 9
@@ -370,6 +375,7 @@ func DrawDiskSelectorOverlay(g *Grid, vols []disk.Volume, selected int, th Theme
 func DrawHelpOverlay(g *Grid, th Theme) {
 	lines := []struct{ k, d string }{
 		{"v", "Toggle RAM view: mini-square map ↔ half-block donut"},
+		{"w", "Toggle CPU/GPU view: silicon transistor cascade ↔ Braille wave"},
 		{"F2 / d", "Switch monitored disk volume"},
 		{"F3 / m", "Toggle Disk Map ↔ Top Fragmented Files table"},
 		{"F5 / s", "Cycle process sort: ↓ MEM → ↓ CPU → ↑ PID"},

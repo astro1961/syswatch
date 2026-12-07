@@ -38,41 +38,45 @@ func TestRenderGridInvariants(t *testing.T) {
 		{240, 65},
 	}
 	modes := []RAMViewMode{RAMViewMap, RAMViewDonut}
+	graphModes := []GraphMode{GraphSilicon, GraphWave}
 
-	for _, mode := range modes {
-		for _, sz := range sizes {
-			w, h := sz[0], sz[1]
-			m := NewModel(Config{
-				Interval: time.Second,
-				RAMView:  mode,
-				Theme:    DefaultTheme(),
-				Demo:     true,
-				Width:    w,
-				Height:   h,
-			})
-			defer m.Close()
+	for _, gMode := range graphModes {
+		for _, mode := range modes {
+			for _, sz := range sizes {
+				w, h := sz[0], sz[1]
+				m := NewModel(Config{
+					Interval:  time.Second,
+					RAMView:   mode,
+					GraphMode: gMode,
+					Theme:     DefaultTheme(),
+					Demo:      true,
+					Width:     w,
+					Height:    h,
+				})
+				defer m.Close()
 
-			g := m.RenderGrid(w, h)
-			plain := g.ToPlain()
-			lines := strings.Split(plain, "\n")
-			if len(lines) != h {
-				t.Fatalf("mode=%v size=%dx%d: expected %d lines, got %d", mode, w, h, h, len(lines))
-			}
-			for i, line := range lines {
-				if rc := utf8.RuneCountInString(line); rc != w {
-					t.Fatalf("mode=%v size=%dx%d line %d: expected %d runes, got %d: %q", mode, w, h, i, w, rc, line)
+				g := m.RenderGrid(w, h)
+				plain := g.ToPlain()
+				lines := strings.Split(plain, "\n")
+				if len(lines) != h {
+					t.Fatalf("graph=%v mode=%v size=%dx%d: expected %d lines, got %d", gMode, mode, w, h, h, len(lines))
 				}
-			}
-			// Verify strictly read-only: no Kill hotkey anywhere
-			if strings.Contains(plain, "F9 Kill") {
-				t.Fatalf("read-only violation: found 'F9 Kill' in rendered frame")
-			}
-			// Verify box titles present
-			if !strings.Contains(plain, "mem · cpu ↑ / gpu ↓") {
-				t.Fatalf("missing top panel title at %dx%d", w, h)
-			}
-			if !strings.Contains(plain, "disk map") {
-				t.Fatalf("missing disk map title at %dx%d", w, h)
+				for i, line := range lines {
+					if rc := utf8.RuneCountInString(line); rc != w {
+						t.Fatalf("graph=%v mode=%v size=%dx%d line %d: expected %d runes, got %d: %q", gMode, mode, w, h, i, w, rc, line)
+					}
+				}
+				// Verify strictly read-only: no Kill hotkey anywhere
+				if strings.Contains(plain, "F9 Kill") {
+					t.Fatalf("read-only violation: found 'F9 Kill' in rendered frame")
+				}
+				// Verify box titles present
+				if !strings.Contains(plain, "mem · cpu ↑ / gpu ↓") {
+					t.Fatalf("missing top panel title at %dx%d", w, h)
+				}
+				if !strings.Contains(plain, "disk map") {
+					t.Fatalf("missing disk map title at %dx%d", w, h)
+				}
 			}
 		}
 	}

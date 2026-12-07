@@ -20,17 +20,18 @@ type MemStats struct {
 
 // CPUStats represents aggregate CPU utilization, clock, temperature, load, and uptime.
 type CPUStats struct {
-	UsagePct float64 // Total CPU usage (0..100 across all cores)
-	BusyCore float64 // Equivalent busy cores (e.g. 2.3 = 230% top-style)
-	Cores    int
-	FreqGHz  float64
-	TempC    float64
-	HasTemp  bool
-	Load1    float64
-	Load5    float64
-	Load15   float64
-	HasLoad  bool
-	Uptime   time.Duration
+	UsagePct   float64   // Total CPU usage (0..100 across all cores)
+	PerCorePct []float64 // Per-logical-core usage (0..100) when available
+	BusyCore   float64   // Equivalent busy cores (e.g. 2.3 = 230% top-style)
+	Cores      int
+	FreqGHz    float64
+	TempC      float64
+	HasTemp    bool
+	Load1      float64
+	Load5      float64
+	Load15     float64
+	HasLoad    bool
+	Uptime     time.Duration
 }
 
 // HostInfo captures static system identity displayed in the top bar.

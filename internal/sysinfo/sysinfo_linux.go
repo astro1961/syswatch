@@ -21,11 +21,17 @@ var (
 	threadsRe      = regexp.MustCompile(`(?m)^Threads:\s+(\d+)`)
 )
 
+type coreTicks struct {
+	busy  uint64
+	total uint64
+}
+
 type linuxCollector struct {
 	mu           sync.Mutex
 	host         HostInfo
 	prevCPUBusy  uint64
 	prevCPUTotal uint64
+	prevCores    []coreTicks
 	hasPrevCPU   bool
 	prevProcTime map[int]uint64
 	prevSampleAt time.Time
@@ -53,44 +59,56 @@ func (c *linuxCollector) Collect() (Snapshot, error) {
 		mem.HasFragPct = true
 	}
 
-	busy, total, cores, err := readCPUStatLinux()
+	busy, total, coreCur, err := readCPUStatFullLinux()
 	if err != nil {
 		return Snapshot{}, err
 	}
+	cores := len(coreCur)
+	if cores == 0 {
+		cores = runtime.NumCPU()
+	}
 	var usagePct float64
 	var deltaTotal uint64
+	var perCorePct []float64
 	if c.hasPrevCPU && total > c.prevCPUTotal {
 		deltaTotal = total - c.prevCPUTotal
 		deltaBusy := busy - c.prevCPUBusy
 		usagePct = 100.0 * float64(deltaBusy) / float64(deltaTotal)
+		perCorePct = computePerCorePct(c.prevCores, coreCur)
 	} else {
 		// Short initial baseline sample so the first frame isn't always 0%
 		time.Sleep(120 * time.Millisecond)
-		b2, t2, c2, err2 := readCPUStatLinux()
+		b2, t2, c2, err2 := readCPUStatFullLinux()
 		if err2 == nil && t2 > total {
 			deltaTotal = t2 - total
 			usagePct = 100.0 * float64(b2-busy) / float64(deltaTotal)
-			busy, total, cores = b2, t2, c2
+			perCorePct = computePerCorePct(coreCur, c2)
+			busy, total, coreCur = b2, t2, c2
+			if len(coreCur) > 0 {
+				cores = len(coreCur)
+			}
 		}
 	}
 	c.prevCPUBusy = busy
 	c.prevCPUTotal = total
+	c.prevCores = coreCur
 	c.hasPrevCPU = true
 
 	l1, l5, l15, hasLoad := readLoadAvgLinux()
 	temp, hasTemp := readCPUTempLinux()
 	cpu := CPUStats{
-		UsagePct: clamp(usagePct, 0, 100),
-		BusyCore: clamp(usagePct, 0, 100) / 100.0 * float64(cores),
-		Cores:    cores,
-		FreqGHz:  readCPUFreqGHzLinux(),
-		TempC:    temp,
-		HasTemp:  hasTemp,
-		Load1:    l1,
-		Load5:    l5,
-		Load15:   l15,
-		HasLoad:  hasLoad,
-		Uptime:   readUptimeLinux(),
+		UsagePct:   clamp(usagePct, 0, 100),
+		PerCorePct: perCorePct,
+		BusyCore:   clamp(usagePct, 0, 100) / 100.0 * float64(cores),
+		Cores:      cores,
+		FreqGHz:    readCPUFreqGHzLinux(),
+		TempC:      temp,
+		HasTemp:    hasTemp,
+		Load1:      l1,
+		Load5:      l5,
+		Load15:     l15,
+		HasLoad:    hasLoad,
+		Uptime:     readUptimeLinux(),
 	}
 
 	procs, totalThreads, nextProcTimes := readProcessesLinux(c.prevProcTime, deltaTotal, cores)
@@ -307,12 +325,65 @@ func ParseCPUStat(content string) (busy uint64, total uint64, cores int, err err
 	return busy, total, cores, nil
 }
 
-func readCPUStatLinux() (uint64, uint64, int, error) {
+func readCPUStatFullLinux() (uint64, uint64, []coreTicks, error) {
 	b, err := os.ReadFile("/proc/stat")
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, nil, err
 	}
-	return ParseCPUStat(string(b))
+	return parseCPUStatFull(string(b))
+}
+
+func parseCPUStatFull(content string) (busy uint64, total uint64, cores []coreTicks, err error) {
+	lines := strings.Split(content, "\n")
+	var found bool
+	for _, line := range lines {
+		if strings.HasPrefix(line, "cpu ") {
+			busy, total = parseCPUTickLine(line)
+			found = true
+		} else if len(line) > 3 && strings.HasPrefix(line, "cpu") && line[3] >= '0' && line[3] <= '9' {
+			cb, ct := parseCPUTickLine(line)
+			cores = append(cores, coreTicks{busy: cb, total: ct})
+		}
+	}
+	if !found {
+		return 0, 0, nil, fmt.Errorf("missing cpu line in /proc/stat")
+	}
+	return busy, total, cores, nil
+}
+
+func parseCPUTickLine(line string) (busy uint64, total uint64) {
+	fields := strings.Fields(line)
+	if len(fields) < 5 {
+		return 0, 0
+	}
+	vals := fields[1:]
+	limit := min(8, len(vals))
+	var ticks [8]uint64
+	for i := 0; i < limit; i++ {
+		v, _ := strconv.ParseUint(vals[i], 10, 64)
+		ticks[i] = v
+		total += v
+	}
+	idle := ticks[3] + ticks[4]
+	if total > idle {
+		busy = total - idle
+	}
+	return busy, total
+}
+
+func computePerCorePct(prev, cur []coreTicks) []float64 {
+	if len(prev) == 0 || len(prev) != len(cur) {
+		return nil
+	}
+	out := make([]float64, len(cur))
+	for i := range cur {
+		if cur[i].total > prev[i].total && cur[i].busy >= prev[i].busy {
+			dt := cur[i].total - prev[i].total
+			db := cur[i].busy - prev[i].busy
+			out[i] = clamp(100.0*float64(db)/float64(dt), 0, 100)
+		}
+	}
+	return out
 }
 
 func readCPUFreqGHzLinux() float64 {
