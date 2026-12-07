@@ -55,11 +55,9 @@ func DrawRAMMap(g *Grid, ox, oy, cols, termRows int, slices []RAMSlice, totalByt
 		return
 	}
 
-	// Fill linear mini-square buffer proportionally to process slices + cache + free
+	// Fill linear mini-square buffer proportionally to process slices + cache (free stays hasColor=false)
 	colors := make([]RGB, totalCells)
-	for i := range colors {
-		colors[i] = th.EmptyCell
-	}
+	used := make([]bool, totalCells)
 
 	denom := float64(totalBytes)
 	var sliceSum uint64
@@ -84,34 +82,55 @@ func DrawRAMMap(g *Grid, ox, oy, cols, termRows int, slices []RAMSlice, totalByt
 		}
 		for k := 0; k < nCells && cursor < totalCells; k++ {
 			colors[cursor] = sl.Color
+			used[cursor] = true
 			cursor++
 		}
 	}
 
-	// Render 2 vertical mini-squares per terminal row via ▀ (or shade glyphs in --mono)
+	// Render 2 vertical mini-squares per terminal row via ▀/▄/█; free space uses transparent terminal bg + subtle boundary dots
 	for tr := 0; tr < termRows; tr++ {
 		topRow := tr * 2
 		botRow := topRow + 1
 		for c := 0; c < cols; c++ {
-			topCol := colors[topRow*cols+c]
-			botCol := colors[botRow*cols+c]
+			topIdx := topRow*cols + c
+			botIdx := botRow*cols + c
+			topUsed := used[topIdx]
+			botUsed := used[botIdx]
+			topCol := colors[topIdx]
+			botCol := colors[botIdx]
+
 			if th.Mono {
 				ch := '·'
-				if topCol != th.EmptyCell && botCol != th.EmptyCell {
+				if topUsed && botUsed {
 					if topCol == th.CacheCol || botCol == th.CacheCol {
 						ch = '▒'
 					} else {
 						ch = '█'
 					}
-				} else if topCol != th.EmptyCell {
+				} else if topUsed {
 					ch = '▀'
-				} else if botCol != th.EmptyCell {
+				} else if botUsed {
 					ch = '▄'
 				}
 				g.PutRune(ox+c, oy+1+tr, ch, th.Text, false)
 				continue
 			}
-			g.PutRuneBg(ox+c, oy+1+tr, '▀', topCol, botCol, false)
+
+			switch {
+			case !topUsed && !botUsed:
+				// Transparent background with delicate dot grid marking free space boundaries
+				g.PutRune(ox+c, oy+1+tr, '·', th.Div, false)
+			case topUsed && !botUsed:
+				g.PutRune(ox+c, oy+1+tr, '▀', topCol, false)
+			case !topUsed && botUsed:
+				g.PutRune(ox+c, oy+1+tr, '▄', botCol, false)
+			default:
+				if topCol == botCol {
+					g.PutRune(ox+c, oy+1+tr, '█', topCol, false)
+				} else {
+					g.PutRuneBg(ox+c, oy+1+tr, '▀', topCol, botCol, false)
+				}
+			}
 		}
 	}
 }

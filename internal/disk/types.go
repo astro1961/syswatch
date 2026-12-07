@@ -7,6 +7,9 @@ const (
 	DefaultBlocks = 1024
 	// MaxTopFragmented is the number of worst-fragmented files tracked for F3 view.
 	MaxTopFragmented = 24
+	// FiemapExtentEncoded marks compressed/encoded extents (e.g. btrfs zstd/lzo)
+	// where logical Length >= actual compressed physical span.
+	FiemapExtentEncoded uint32 = 0x0008
 )
 
 // Volume describes a mounted filesystem/drive.
@@ -49,6 +52,7 @@ type FragSnapshot struct {
 	Zoom               int
 	Cells              []CellSummary
 	TotalFiles         int
+	ScannedBytes       uint64
 	FragmentedFiles    int
 	TotalFragments     int
 	FragmentedPct      float64
@@ -67,23 +71,49 @@ type IOStats struct {
 	WriteMBs float64
 }
 
-// MergeContiguousExtents collapses physically adjacent extents (e.g. ext4/btrfs 128 MiB extent caps)
-// into true physically contiguous runs.
+// MergeContiguousExtents collapses physically adjacent extents into true physically contiguous runs.
+// Handles both uncompressed extents (exact adjacency: prev.Physical + prev.Length == next.Physical)
+// and compressed/encoded extents (btrfs/f2fs FIEMAP_EXTENT_ENCODED, where on-disk compressed length <= logical Length).
 func MergeContiguousExtents(exts []Extent) []Extent {
 	if len(exts) <= 1 {
 		return exts
 	}
 	merged := make([]Extent, 0, len(exts))
 	cur := exts[0]
+	lastPhys := cur.Physical
+	lastLen := cur.Length
+	lastFlags := cur.Flags
+
 	for i := 1; i < len(exts); i++ {
 		next := exts[i]
-		if cur.Length > 0 && cur.Physical+cur.Length == next.Physical {
-			cur.Length += next.Length
+		if next.Length == 0 {
+			continue
+		}
+		exactAdjacent := lastLen > 0 && lastPhys+lastLen == next.Physical
+		encodedStride := lastLen
+		if encodedStride < 256*1024 {
+			encodedStride = 256 * 1024
+		}
+		encodedAdjacent := (lastFlags&FiemapExtentEncoded != 0) &&
+			next.Physical > lastPhys &&
+			next.Physical <= lastPhys+encodedStride
+
+		if exactAdjacent || encodedAdjacent {
+			newEnd := next.Physical + next.Length
+			if newEnd > cur.Physical {
+				cur.Length = newEnd - cur.Physical
+			}
+			lastPhys = next.Physical
+			lastLen = next.Length
+			lastFlags = next.Flags
 		} else {
 			if cur.Length > 0 {
 				merged = append(merged, cur)
 			}
 			cur = next
+			lastPhys = next.Physical
+			lastLen = next.Length
+			lastFlags = next.Flags
 		}
 	}
 	if cur.Length > 0 {

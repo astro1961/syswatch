@@ -578,12 +578,13 @@ func (m *Model) RenderGrid(w, h int) *Grid {
 		g.Put(w-8, r1, "100% ↓", th.Dim, false)
 	}
 
-	g.Put(gx, r2, fmt.Sprintf("HISTORY: %ds", histSecs), th.Dim, false)
+	g.Put(gx, r2, "NOW", th.Dim, false)
+	histLbl := fmt.Sprintf("HISTORY: %ds", histSecs)
 	viewHint := fmt.Sprintf("RAM: %s [v]", m.ramView.String())
-	if gx+16+len(viewHint) < w-8 {
-		g.Put(gx+16, r2, viewHint, th.Dim, false)
+	if gx+7+len(viewHint) < w-2-len(histLbl)-2 {
+		g.Put(gx+7, r2, viewHint, th.Dim, false)
 	}
-	g.Put(w-5, r2, "NOW", th.Dim, false)
+	g.Put(w-2-len(histLbl), r2, histLbl, th.Dim, false)
 
 	// ── BOTTOM-LEFT: PROCESSES / GROUPS ──
 	DrawProcPanel(

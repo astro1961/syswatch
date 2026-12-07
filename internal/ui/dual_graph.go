@@ -34,29 +34,35 @@ func brailleRune(dots [4][2]bool) rune {
 	return code
 }
 
+// resampleValues maps history so index 0 (leftmost, right beside RAM) is the NEWEST sample (NOW),
+// and older samples flow left-to-right toward the right edge (HISTORY).
 func resampleValues(arr []float64, n int) []float64 {
 	out := make([]float64, n)
 	if len(arr) == 0 || n <= 0 {
 		return out
 	}
 	if len(arr) == 1 {
-		for i := range out {
-			out[i] = arr[0]
+		out[0] = arr[0]
+		return out
+	}
+	// Left-align newest-first when fewer samples than n exist so the wave grows immediately from the left
+	if len(arr) < n {
+		for i := 0; i < len(arr); i++ {
+			out[i] = arr[len(arr)-1-i]
 		}
 		return out
 	}
-	// Right-align live history when fewer samples than n exist
-	if len(arr) < n {
-		offset := n - len(arr)
-		copy(out[offset:], arr)
-		return out
-	}
+	// Reverse-resample full history: out[0] = newest (arr[len-1]), out[n-1] = oldest (arr[0])
+	last := len(arr) - 1
 	for i := 0; i < n; i++ {
-		idx := float64(i) * float64(len(arr)-1) / float64(max(1, n-1))
-		lo := int(idx)
+		idx := float64(last) - float64(i)*float64(last)/float64(max(1, n-1))
+		lo := int(math.Floor(idx))
 		hi := lo + 1
-		if hi >= len(arr) {
-			hi = len(arr) - 1
+		if lo < 0 {
+			lo = 0
+		}
+		if hi > last {
+			hi = last
 		}
 		f := idx - float64(lo)
 		out[i] = arr[lo]*(1-f) + arr[hi]*f

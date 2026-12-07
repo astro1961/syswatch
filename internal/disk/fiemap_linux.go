@@ -35,26 +35,52 @@ func PlatformSourceName() string {
 	return "FIEMAP LIVE"
 }
 
-// DefaultScanRoot returns a sensible default directory for a given volume mount point.
+// DefaultScanRoot returns the target volume mount point so the entire filesystem is mapped.
 func DefaultScanRoot(vol Volume) string {
-	home, err := os.UserHomeDir()
-	if err == nil && home != "" && isOnSameMount(home, vol.MountPoint) {
-		return home
-	}
 	if vol.MountPoint != "" {
 		return vol.MountPoint
 	}
 	return "/"
 }
 
-func isOnSameMount(path, mount string) bool {
-	if mount == "" {
-		return false
+// sameFilesystemFilter returns a predicate matching ALL mount points backed by the same
+// physical block device as vol (crucial for btrfs where subvolumes like /@home and /@log
+// get distinct st_dev IDs on the same underlying /dev/mapper/root volume).
+func sameFilesystemFilter(vol Volume, root string) func(string) bool {
+	allowed := make(map[uint64]bool, 8)
+	var rootSt unix.Stat_t
+	if err := unix.Lstat(root, &rootSt); err == nil {
+		allowed[uint64(rootSt.Dev)] = true
 	}
-	if mount == "/" {
-		return strings.HasPrefix(path, "/")
+	if vol.Device != "" {
+		if f, err := os.Open("/proc/mounts"); err == nil {
+			sc := bufio.NewScanner(f)
+			for sc.Scan() {
+				fields := strings.Fields(sc.Text())
+				if len(fields) < 2 {
+					continue
+				}
+				if fields[0] == vol.Device {
+					mp := unescapeMountPath(fields[1])
+					var st unix.Stat_t
+					if err := unix.Lstat(mp, &st); err == nil {
+						allowed[uint64(st.Dev)] = true
+					}
+				}
+			}
+			f.Close()
+		}
 	}
-	return path == mount || strings.HasPrefix(path, strings.TrimRight(mount, "/")+"/")
+	if len(allowed) == 0 {
+		return func(string) bool { return true }
+	}
+	return func(path string) bool {
+		var st unix.Stat_t
+		if err := unix.Lstat(path, &st); err != nil {
+			return false
+		}
+		return allowed[uint64(st.Dev)]
+	}
 }
 
 // GetFileExtents queries physical disk extents for a file using Linux FS_IOC_FIEMAP (read-only).
@@ -229,11 +255,6 @@ func shouldSkipDir(path string) bool {
 	switch clean {
 	case "/proc", "/sys", "/dev", "/run", "/tmp", "/var/run", "/lost+found":
 		return true
-	}
-	base := filepath.Base(clean)
-	if base == ".git" || base == "node_modules" || base == "__pycache__" {
-		// Skip tiny-file storms that add latency without large disk footprint
-		return false
 	}
 	return false
 }

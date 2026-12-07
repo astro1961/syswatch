@@ -24,6 +24,18 @@ func TestMergeContiguousExtents(t *testing.T) {
 	if got[1].Physical != 90000 || got[1].Length != 4096 {
 		t.Fatalf("unexpected second extent: %+v", got[1])
 	}
+
+	// btrfs zstd compressed extents (FIEMAP_EXTENT_ENCODED): on-disk delta <= logical 128 KiB
+	btrfsExts := []Extent{
+		{Logical: 0, Physical: 41126572032, Length: 131072, Flags: FiemapExtentEncoded},
+		{Logical: 131072, Physical: 41126649856, Length: 131072, Flags: FiemapExtentEncoded}, // +77824 <= 131072 -> contiguous!
+		{Logical: 262144, Physical: 41126727680, Length: 131072, Flags: FiemapExtentEncoded}, // +77824 <= 131072 -> contiguous!
+		{Logical: 393216, Physical: 41270706176, Length: 131072, Flags: FiemapExtentEncoded}, // +143 MiB -> real fragment!
+	}
+	gotBtrfs := MergeContiguousExtents(btrfsExts)
+	if len(gotBtrfs) != 2 {
+		t.Fatalf("expected 2 runs for compressed btrfs extents, got %d: %+v", len(gotBtrfs), gotBtrfs)
+	}
 }
 
 func TestLiveMapperRealFileAndZoom(t *testing.T) {

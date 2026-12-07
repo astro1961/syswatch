@@ -66,16 +66,16 @@ func DrawDiskPanel(g *Grid, x, y, w, h int, snap disk.FragSnapshot, io disk.IOSt
 	// Resample snap.Cells into totalGridCells so every terminal size renders cleanly
 	gridCells := resampleDiskCells(snap.Cells, totalGridCells)
 
-	colorForCell := func(c disk.CellSummary) RGB {
+	colorForCell := func(c disk.CellSummary) (RGB, bool) {
 		if c.Live {
-			return th.DiskLive
+			return th.DiskLive, true
 		}
 		if c.Occupancy < 0.04 {
-			return th.EmptyCell
+			return RGB{}, false
 		}
 		// 2-color calm blend: sage green (contiguous) -> muted coral-rose (fragmented)
-		base := Lerp(th.DiskOK, th.DiskFrag, clamp01(c.FragRatio*1.25))
-		return Lerp(th.EmptyCell, base, 0.30+0.70*clamp01(c.Occupancy))
+		base := Lerp(th.DiskOK, th.DiskFrag, clamp01(c.FragRatio*1.15))
+		return Lerp(th.Bg, base, 0.35+0.65*clamp01(c.Occupancy)), true
 	}
 
 	for tr := 0; tr < mapTermRows; tr++ {
@@ -105,37 +105,49 @@ func DrawDiskPanel(g *Grid, x, y, w, h int, snap disk.FragSnapshot, io disk.IOSt
 				g.PutRune(x+8+c, y+1+tr, ch, th.Text, false)
 				continue
 			}
-			topCol := colorForCell(topCell)
-			botCol := colorForCell(botCell)
-			g.PutRuneBg(x+8+c, y+1+tr, '▀', topCol, botCol, false)
+			topCol, topOcc := colorForCell(topCell)
+			botCol, botOcc := colorForCell(botCell)
+			switch {
+			case !topOcc && !botOcc:
+				// Free space: transparent terminal background with subtle boundary dots (v3 style)
+				g.PutRune(x+8+c, y+1+tr, '·', th.Div, false)
+			case topOcc && !botOcc:
+				g.PutRune(x+8+c, y+1+tr, '▀', topCol, false)
+			case !topOcc && botOcc:
+				g.PutRune(x+8+c, y+1+tr, '▄', botCol, false)
+			default:
+				if topCol == botCol {
+					g.PutRune(x+8+c, y+1+tr, '█', topCol, false)
+				} else {
+					g.PutRuneBg(x+8+c, y+1+tr, '▀', topCol, botCol, false)
+				}
+			}
 		}
 	}
 
-	// Compact legend line
+	// Compact legend line (free = · on transparent bg, filled = luminance ramp)
 	ly := y + h - 4
 	if ly > y+mapTermRows {
 		lx := x + 2
 		g.Put(lx, ly, "Fill:", th.Dim, false)
-		for k := 0; k < 5; k++ {
-			step := th.EmptyCell
-			if k > 0 {
-				step = Lerp(th.EmptyCell, th.DiskOK, 0.30+0.70*(float64(k)/4.0))
-			}
-			g.PutRuneBg(lx+6+k*2, ly, '▀', step, step, false)
+		g.PutRune(lx+6, ly, '·', th.Div, false)
+		for k := 1; k <= 4; k++ {
+			step := Lerp(th.Bg, th.DiskOK, 0.35+0.65*(float64(k)/4.0))
+			g.PutRune(lx+6+k*2, ly, '█', step, false)
 		}
 		cx := lx + 18
 		if cx+14 < x+w-1 {
-			g.PutRuneBg(cx, ly, '▀', th.DiskOK, th.DiskOK, false)
+			g.PutRune(cx, ly, '█', th.DiskOK, false)
 			g.Put(cx+2, ly, "Contiguous", th.Dim, false)
 			cx += 14
 		}
 		if cx+14 < x+w-1 {
-			g.PutRuneBg(cx, ly, '▀', th.DiskFrag, th.DiskFrag, false)
+			g.PutRune(cx, ly, '█', th.DiskFrag, false)
 			g.Put(cx+2, ly, "Fragmented", th.Dim, false)
 			cx += 14
 		}
 		if cx+11 < x+w-1 {
-			g.PutRuneBg(cx, ly, '▀', th.DiskLive, th.DiskLive, false)
+			g.PutRune(cx, ly, '█', th.DiskLive, false)
 			g.Put(cx+2, ly, "Live I/O", th.Dim, false)
 		}
 	}
@@ -181,7 +193,12 @@ func DrawDiskPanel(g *Grid, x, y, w, h int, snap disk.FragSnapshot, io disk.IOSt
 	if snap.Volume.TotalBytes > 0 && totalGridCells > 0 {
 		perBlock = (snap.Volume.TotalBytes / uint64(zoom)) / uint64(totalGridCells)
 	}
-	infoPrefix := fmt.Sprintf("1 blk = %s · %d mini-sq · %dx", FormatBytesShort(perBlock), totalGridCells, zoom)
+	infoPrefix := fmt.Sprintf("1 blk=%s · %dx", FormatBytesShort(perBlock), zoom)
+	if snap.ScannedBytes > 0 {
+		infoPrefix += fmt.Sprintf(" · Mapped %s (%s f)", FormatBytesShort(snap.ScannedBytes), FormatIntSpaces(snap.TotalFiles))
+	} else {
+		infoPrefix += fmt.Sprintf(" · %d sq", totalGridCells)
+	}
 	px = x + 2
 	g.PutTrunc(px, my2, x+w-2-px, infoPrefix, th.Dim, false)
 	px += len([]rune(infoPrefix))

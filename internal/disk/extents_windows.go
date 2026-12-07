@@ -5,7 +5,6 @@ package disk
 import (
 	"encoding/binary"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -41,16 +40,22 @@ func PlatformSourceName() string {
 	return "NTFS LIVE"
 }
 
-// DefaultScanRoot returns a sensible default directory for a given drive volume.
+// DefaultScanRoot returns the target volume mount point so the entire drive is mapped.
 func DefaultScanRoot(vol Volume) string {
-	home, err := os.UserHomeDir()
-	if err == nil && home != "" && len(vol.MountPoint) >= 2 && strings.EqualFold(home[:2], vol.MountPoint[:2]) {
-		return home
-	}
 	if vol.MountPoint != "" {
 		return vol.MountPoint
 	}
 	return `C:\`
+}
+
+func sameFilesystemFilter(_ Volume, root string) func(string) bool {
+	vol := filepath.VolumeName(root)
+	return func(path string) bool {
+		if vol == "" {
+			return true
+		}
+		return strings.EqualFold(filepath.VolumeName(path), vol)
+	}
 }
 
 func getClusterSize(path string) uint64 {

@@ -2,7 +2,7 @@ package disk
 
 import (
 	"context"
-	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,11 +13,12 @@ import (
 )
 
 const (
-	maxScanFiles   = 24000
+	maxScanFiles   = 250000
 	maxWatchDirs   = 200
 	liveFlashTTL   = 2500 * time.Millisecond
-	scanWorkers    = 4
-	minTrackSize   = 4096 // ignore tiny <4 KiB files (often inline metadata)
+	scanWorkers    = 8
+	minTrackSize   = 4096      // minimum for single-file live fsnotify updates
+	bfsMinFileSize = 32 * 1024 // bulk volume scan prioritizes files >= 32 KiB (>98% of disk bytes)
 	rebuildMinStep = 250 * time.Millisecond
 )
 
@@ -65,7 +66,7 @@ func NewLiveMapper(vol Volume, scanRoot string, totalBlocks int) *LiveMapper {
 		scanRoot:    scanRoot,
 		totalBlocks: totalBlocks,
 		zoom:        1,
-		files:       make(map[string]*fileEntry, 1024),
+		files:       make(map[string]*fileEntry, 4096),
 		dirty:       true,
 	}
 }
@@ -116,7 +117,7 @@ func (m *LiveMapper) SwitchVolume(parent context.Context, vol Volume, scanRoot s
 	m.scanRoot = scanRoot
 	m.zoom = 1
 	m.zoomWindow = 0
-	m.files = make(map[string]*fileEntry, 1024)
+	m.files = make(map[string]*fileEntry, 4096)
 	m.dirty = true
 	m.lastErr = ""
 	m.mu.Unlock()
@@ -234,7 +235,10 @@ func (m *LiveMapper) removeFile(path string) {
 	m.mu.Unlock()
 }
 
-func (m *LiveMapper) runInitialScan(ctx context.Context, _ Volume, root string) {
+// runInitialScan performs a same-filesystem Breadth-First Search (BFS) across the volume
+// so all top-level regions (/usr, /var, /home, /opt, etc.) are sampled evenly rather than
+// getting trapped in a single deep directory of tiny files.
+func (m *LiveMapper) runInitialScan(ctx context.Context, vol Volume, root string) {
 	defer func() {
 		m.mu.Lock()
 		m.scanning = false
@@ -242,7 +246,9 @@ func (m *LiveMapper) runInitialScan(ctx context.Context, _ Volume, root string) 
 		m.mu.Unlock()
 	}()
 
-	pathsCh := make(chan string, 256)
+	sameFS := sameFilesystemFilter(vol, root)
+
+	pathsCh := make(chan string, 1024)
 	var workers sync.WaitGroup
 	for i := 0; i < scanWorkers; i++ {
 		workers.Add(1)
@@ -259,39 +265,58 @@ func (m *LiveMapper) runInitialScan(ctx context.Context, _ Volume, root string) 
 		}()
 	}
 
+	queue := []string{root}
 	count := 0
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+
+	for len(queue) > 0 && count < maxScanFiles {
 		select {
 		case <-ctx.Done():
-			return filepath.SkipAll
+			close(pathsCh)
+			workers.Wait()
+			return
 		default:
 		}
+
+		cur := queue[0]
+		queue = queue[1:]
+
+		entries, err := os.ReadDir(cur)
 		if err != nil {
-			if d != nil && d.IsDir() {
-				return filepath.SkipDir
+			continue
+		}
+		for _, e := range entries {
+			if count >= maxScanFiles {
+				break
 			}
-			return nil
-		}
-		if d.IsDir() {
-			if path != root && shouldSkipDir(path) {
-				return filepath.SkipDir
+			typ := e.Type()
+			if typ&os.ModeSymlink != 0 {
+				continue
 			}
-			return nil
+			full := filepath.Join(cur, e.Name())
+			if e.IsDir() {
+				if shouldSkipDir(full) || !sameFS(full) {
+					continue
+				}
+				queue = append(queue, full)
+				continue
+			}
+			if !typ.IsRegular() {
+				continue
+			}
+			// Bulk BFS prioritizes files >= 32 KiB so millions of tiny cache/metadata files don't starve full-disk coverage
+			if info, err := e.Info(); err == nil && info.Size() < bfsMinFileSize {
+				continue
+			}
+			count++
+			select {
+			case pathsCh <- full:
+			case <-ctx.Done():
+				close(pathsCh)
+				workers.Wait()
+				return
+			}
 		}
-		if d.Type()&os.ModeSymlink != 0 || !d.Type().IsRegular() {
-			return nil
-		}
-		if count >= maxScanFiles {
-			return filepath.SkipAll
-		}
-		count++
-		select {
-		case pathsCh <- path:
-		case <-ctx.Done():
-			return filepath.SkipAll
-		}
-		return nil
-	})
+	}
 
 	close(pathsCh)
 	workers.Wait()
@@ -304,7 +329,14 @@ func (m *LiveMapper) runLiveWatcher(ctx context.Context, root string) {
 	}
 	defer watcher.Close()
 
-	// Add root and up to maxWatchDirs immediate subdirectories (2 levels deep)
+	// Prefer watching user's home directory when root is "/" so live writes flash immediately
+	watchRoot := root
+	if root == "/" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			watchRoot = home
+		}
+	}
+
 	watched := 0
 	addDir := func(dir string) {
 		if watched >= maxWatchDirs || shouldSkipDir(dir) {
@@ -314,14 +346,14 @@ func (m *LiveMapper) runLiveWatcher(ctx context.Context, root string) {
 			watched++
 		}
 	}
-	addDir(root)
-	if entries, err := os.ReadDir(root); err == nil {
+	addDir(watchRoot)
+	if entries, err := os.ReadDir(watchRoot); err == nil {
 		for _, e := range entries {
 			if watched >= maxWatchDirs {
 				break
 			}
 			if e.IsDir() && e.Type()&os.ModeSymlink == 0 {
-				sub := filepath.Join(root, e.Name())
+				sub := filepath.Join(watchRoot, e.Name())
 				addDir(sub)
 				if subEntries, err := os.ReadDir(sub); err == nil {
 					for _, se := range subEntries {
@@ -350,7 +382,6 @@ func (m *LiveMapper) runLiveWatcher(ctx context.Context, root string) {
 				continue
 			}
 			if ev.Has(fsnotify.Write) || ev.Has(fsnotify.Create) {
-				// If a new directory was created, watch it if within budget
 				if info, err := os.Lstat(ev.Name); err == nil {
 					if info.IsDir() {
 						addDir(ev.Name)
@@ -381,12 +412,34 @@ func (m *LiveMapper) Snapshot() FragSnapshot {
 	if !m.dirty && m.hasLiveFlash && now.Sub(m.lastRebuild) < rebuildMinStep {
 		return m.cachedSnap
 	}
+	if m.scanning && len(m.cachedSnap.Cells) == m.totalBlocks && now.Sub(m.lastRebuild) < rebuildMinStep {
+		return m.cachedSnap
+	}
 
 	snap := m.rebuildLocked(now)
 	m.cachedSnap = snap
 	m.dirty = false
 	m.lastRebuild = now
 	return snap
+}
+
+// fileFragSeverity computes a proportional fragmentation score [0..1] for a file so
+// a huge multi-GB file split into 2 extents doesn't paint gigabytes bright coral,
+// while genuinely fragmented files (many short extents) highlight clearly.
+func fileFragSeverity(size uint64, fragments int) float64 {
+	if fragments <= 1 {
+		return 0.0
+	}
+	// Expected healthy chunk scale: 1 extent per 8 MiB (at least 3 extents before severe)
+	scale := math.Max(3.0, float64(size)/(8.0*1024.0*1024.0))
+	s := float64(fragments-1) / scale
+	if s < 0.25 {
+		return 0.25
+	}
+	if s > 1.0 {
+		return 1.0
+	}
+	return s
 }
 
 func (m *LiveMapper) rebuildLocked(now time.Time) FragSnapshot {
@@ -410,10 +463,10 @@ func (m *LiveMapper) rebuildLocked(now time.Time) FragSnapshot {
 		return snap
 	}
 
-	// Determine physical address span across observed extents + volume capacity.
 	minPhys := ^uint64(0)
 	maxPhys := uint64(0)
-	var totalBytes, fragBytes uint64
+	var totalBytes uint64
+	var weightedFragBytes float64
 	var totalExtents int
 	var largestExtent uint64
 	var fragFiles int
@@ -423,8 +476,8 @@ func (m *LiveMapper) rebuildLocked(now time.Time) FragSnapshot {
 
 	for path, fe := range m.files {
 		snap.TotalFiles++
-		isFrag := fe.fragments > 1
-		if isFrag {
+		fWeight := fileFragSeverity(fe.size, fe.fragments)
+		if fe.fragments > 1 {
 			fragFiles++
 			snap.TotalFragments += fe.fragments - 1
 			top = append(top, FileFragInfo{
@@ -442,8 +495,8 @@ func (m *LiveMapper) rebuildLocked(now time.Time) FragSnapshot {
 			}
 			totalExtents++
 			totalBytes += ext.Length
-			if isFrag {
-				fragBytes += ext.Length
+			if fWeight > 0 {
+				weightedFragBytes += float64(ext.Length) * fWeight
 			}
 			if ext.Length > largestExtent {
 				largestExtent = ext.Length
@@ -458,13 +511,12 @@ func (m *LiveMapper) rebuildLocked(now time.Time) FragSnapshot {
 		}
 	}
 	m.hasLiveFlash = anyLive
+	snap.ScannedBytes = totalBytes
 
 	if maxPhys <= minPhys {
 		return snap
 	}
 
-	// Anchor span to [0, max(vol.TotalBytes, maxPhys)] when physical LBAs fit volume space,
-	// or [minPhys, maxPhys] for chunk-shifted filesystems (e.g., btrfs high logical offsets).
 	spanStart := uint64(0)
 	spanEnd := maxPhys
 	if m.vol.TotalBytes > spanEnd && minPhys < m.vol.TotalBytes {
@@ -477,7 +529,6 @@ func (m *LiveMapper) rebuildLocked(now time.Time) FragSnapshot {
 		fullSpan = 1
 	}
 
-	// Apply zoom window (1x, 2x, 4x, 8x)
 	zoom := m.zoom
 	if zoom < 1 {
 		zoom = 1
@@ -490,11 +541,11 @@ func (m *LiveMapper) rebuildLocked(now time.Time) FragSnapshot {
 	winEnd := winStart + winSpan
 
 	occBytes := make([]uint64, n)
-	fragCellBytes := make([]uint64, n)
+	fragWeighted := make([]float64, n)
 	liveFlags := make([]bool, n)
 
 	for _, fe := range m.files {
-		isFrag := fe.fragments > 1
+		fWeight := fileFragSeverity(fe.size, fe.fragments)
 		isLive := now.Before(fe.liveUntil)
 		for _, ext := range fe.extents {
 			if ext.Length == 0 {
@@ -529,8 +580,8 @@ func (m *LiveMapper) rebuildLocked(now time.Time) FragSnapshot {
 			}
 			for idx := iStart; idx <= iEnd; idx++ {
 				occBytes[idx] += perCell
-				if isFrag {
-					fragCellBytes[idx] += perCell
+				if fWeight > 0 {
+					fragWeighted[idx] += float64(perCell) * fWeight
 				}
 				if isLive {
 					liveFlags[idx] = true
@@ -539,8 +590,7 @@ func (m *LiveMapper) rebuildLocked(now time.Time) FragSnapshot {
 		}
 	}
 
-	// Normalize cell occupancy against bucket capacity and 90th-percentile non-empty density
-	// so partial-directory scans remain legible while preserving relative block fill.
+	// Normalize cell occupancy against bucket capacity and 85th-percentile non-empty density
 	nonEmpty := make([]uint64, 0, n)
 	for _, b := range occBytes {
 		if b > 0 {
@@ -553,9 +603,9 @@ func (m *LiveMapper) rebuildLocked(now time.Time) FragSnapshot {
 	}
 	if len(nonEmpty) > 0 {
 		sort.Slice(nonEmpty, func(i, j int) bool { return nonEmpty[i] < nonEmpty[j] })
-		p90 := nonEmpty[int(float64(len(nonEmpty)-1)*0.90)]
-		if p90 > 0 && p90 < refCap {
-			refCap = p90
+		p85 := nonEmpty[int(float64(len(nonEmpty)-1)*0.85)]
+		if p85 > 0 && p85 < refCap {
+			refCap = p85
 		}
 	}
 
@@ -568,10 +618,10 @@ func (m *LiveMapper) rebuildLocked(now time.Time) FragSnapshot {
 		if occ > 1.0 {
 			occ = 1.0
 		}
-		if occ < 0.22 {
-			occ = 0.22
+		if occ < 0.25 {
+			occ = 0.25
 		}
-		fr := float64(fragCellBytes[i]) / float64(occBytes[i])
+		fr := fragWeighted[i] / float64(occBytes[i])
 		if fr > 1.0 {
 			fr = 1.0
 		}
@@ -594,7 +644,7 @@ func (m *LiveMapper) rebuildLocked(now time.Time) FragSnapshot {
 
 	snap.FragmentedFiles = fragFiles
 	if totalBytes > 0 {
-		snap.FragmentedPct = float64(fragBytes) / float64(totalBytes) * 100.0
+		snap.FragmentedPct = weightedFragBytes / float64(totalBytes) * 100.0
 	}
 	if totalExtents > 0 {
 		snap.AvgExtentBytes = totalBytes / uint64(totalExtents)
