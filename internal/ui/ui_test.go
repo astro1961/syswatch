@@ -114,3 +114,49 @@ func TestRenderMonoAndOverlays(t *testing.T) {
 		t.Fatalf("expected top fragmented files header")
 	}
 }
+
+func TestDrawProcPanelLargePIDNoCollision(t *testing.T) {
+	th := LoadTheme("", true)
+	g := NewGrid(40, 10, th.Text)
+	rows := []ProcRow{
+		{PID: 4194304, Name: "herdr-app", MemBytes: 256 * 1024 * 1024, CPUPct: 12.5, Count: 1, Color: th.Text, Colored: true},
+		{PID: 837966, Name: "browser", MemBytes: 512 * 1024 * 1024, CPUPct: 4.2, Count: 16, Color: th.Text, Colored: true},
+	}
+	DrawProcPanel(g, 0, 0, 40, 10, rows, 0, 0, 17, 120, "↓ MEM", true, 0, 0, th)
+	plain := g.ToPlain()
+	if !strings.Contains(plain, "4194304 herdr-app") {
+		t.Fatalf("expected space between 7-digit PID and process name, got:\n%s", plain)
+	}
+	if !strings.Contains(plain, "    16x browser") {
+		t.Fatalf("expected aligned group count before group name, got:\n%s", plain)
+	}
+}
+
+func TestRefreshSeedsSiliconInOnceMode(t *testing.T) {
+	m := NewModel(Config{
+		Interval:  time.Second,
+		RAMView:   RAMViewMap,
+		GraphMode: GraphSilicon,
+		Theme:     LoadTheme("", true),
+		Demo:      true,
+		Width:     114,
+		Height:    34,
+	})
+	defer m.Close()
+
+	// Reset silicon to empty state (simulating baseline 0% CPU on first live sample)
+	m.silicon = NewSiliconField()
+	m.Refresh()
+
+	plain := m.RenderGrid(114, 34).ToPlain()
+	hasBraille := false
+	for _, r := range plain {
+		if r >= 0x2801 && r <= 0x28FF {
+			hasBraille = true
+			break
+		}
+	}
+	if !hasBraille {
+		t.Fatalf("expected Refresh() to seed Silicon Cascade with active Braille glyphs")
+	}
+}

@@ -41,8 +41,14 @@ func DrawProcPanel(
 		return
 	}
 
-	// Column layout adapts to left panel width
-	nameW := innerW - 22
+	// Column layout adapts to left panel width:
+	// [x+2]='●', [x+4..x+10]=7-char PID/CNT, [x+12..]=NAME, +1+MEM(5)+1+CPU%(5)+1(pad)
+	const (
+		idX   = 4
+		idW   = 7
+		nameX = idX + idW + 1 // x+12
+	)
+	nameW := innerW - 24
 	if nameW < 8 {
 		nameW = 8
 	}
@@ -50,14 +56,14 @@ func DrawProcPanel(
 	idHdr := "PID"
 	nameHdr := "PROCESS"
 	if groupMode {
-		idHdr = "CNT"
+		idHdr = "CNT/PID"
 		nameHdr = "GROUP"
 	}
-	g.Put(x+4, y+1, fmt.Sprintf("%5s", idHdr), th.Dim, false)
-	g.PutTrunc(x+10, y+1, nameW, nameHdr, th.Dim, false)
-	g.Put(x+10+nameW+1, y+1, fmt.Sprintf("%5s", "MEM"), th.Dim, false)
-	if x+10+nameW+12 <= x+w-1 {
-		g.Put(x+10+nameW+7, y+1, fmt.Sprintf("%5s", "CPU%"), th.Dim, false)
+	g.Put(x+idX, y+1, fmt.Sprintf("%*s", idW, idHdr), th.Dim, false)
+	g.PutTrunc(x+nameX, y+1, nameW, nameHdr, th.Dim, false)
+	g.Put(x+nameX+nameW+1, y+1, fmt.Sprintf("%5s", "MEM"), th.Dim, false)
+	if x+nameX+nameW+12 <= x+w-1 {
+		g.Put(x+nameX+nameW+7, y+1, fmt.Sprintf("%5s", "CPU%"), th.Dim, false)
 	}
 	g.Put(x+2, y+2, strings.Repeat("─", innerW-2), th.Div, false)
 
@@ -111,13 +117,16 @@ func DrawProcPanel(
 			g.Put(x+2, ry, "●", dotCol, row.Colored)
 		}
 
-		idStr := fmt.Sprintf("%5d", row.PID)
+		idStr := fmt.Sprintf("%*d", idW, row.PID)
 		if groupMode {
 			if row.Count > 1 {
-				idStr = fmt.Sprintf("%4dx", row.Count)
+				idStr = fmt.Sprintf("%*dx", idW-1, row.Count)
 			} else {
-				idStr = fmt.Sprintf("%5d", row.PID)
+				idStr = fmt.Sprintf("%*d", idW, row.PID)
 			}
+		}
+		if len(idStr) > idW {
+			idStr = idStr[len(idStr)-idW:]
 		}
 		nameStr := fmt.Sprintf("%-*s", nameW, TruncateRunes(row.Name, nameW))
 		memStr := fmt.Sprintf("%5s", FormatBytesShort(row.MemBytes))
@@ -135,18 +144,18 @@ func DrawProcPanel(
 		if isSel {
 			idCol = th.Subtext
 			memCol = th.Text
-			g.PutBg(x+4, ry, idStr, idCol, th.SelBg, false)
-			g.PutTruncBg(x+10, ry, nameW, nameStr, rowCol, th.SelBg, true)
-			g.PutBg(x+10+nameW+1, ry, memStr, memCol, th.SelBg, true)
-			if x+10+nameW+7+len(cpuStr) <= x+w-1 {
-				g.PutBg(x+10+nameW+7, ry, cpuStr, cpuCol, th.SelBg, false)
+			g.PutBg(x+idX, ry, idStr, idCol, th.SelBg, false)
+			g.PutTruncBg(x+nameX, ry, nameW, nameStr, rowCol, th.SelBg, true)
+			g.PutBg(x+nameX+nameW+1, ry, memStr, memCol, th.SelBg, true)
+			if x+nameX+nameW+7+len(cpuStr) <= x+w-1 {
+				g.PutBg(x+nameX+nameW+7, ry, cpuStr, cpuCol, th.SelBg, false)
 			}
 		} else {
-			g.Put(x+4, ry, idStr, idCol, false)
-			g.PutTrunc(x+10, ry, nameW, nameStr, rowCol, false)
-			g.Put(x+10+nameW+1, ry, memStr, memCol, false)
-			if x+10+nameW+7+len(cpuStr) <= x+w-1 {
-				g.Put(x+10+nameW+7, ry, cpuStr, cpuCol, false)
+			g.Put(x+idX, ry, idStr, idCol, false)
+			g.PutTrunc(x+nameX, ry, nameW, nameStr, rowCol, false)
+			g.Put(x+nameX+nameW+1, ry, memStr, memCol, false)
+			if x+nameX+nameW+7+len(cpuStr) <= x+w-1 {
+				g.Put(x+nameX+nameW+7, ry, cpuStr, cpuCol, false)
 			}
 		}
 	}

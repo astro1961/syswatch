@@ -68,6 +68,11 @@ type processMemoryCounters struct {
 	PeakPagefileUsage          uintptr
 }
 
+type procKeyWin struct {
+	pid        int
+	createTime uint64
+}
+
 type windowsCollector struct {
 	mu           sync.Mutex
 	host         HostInfo
@@ -75,7 +80,7 @@ type windowsCollector struct {
 	prevKernel   uint64
 	prevUser     uint64
 	hasPrevCPU   bool
-	prevProcTime map[int]uint64
+	prevProcTime map[procKeyWin]uint64
 	load1        float64
 	load5        float64
 	load15       float64
@@ -85,7 +90,7 @@ type windowsCollector struct {
 func NewCollector() Collector {
 	return &windowsCollector{
 		host:         detectHostInfoWindows(),
-		prevProcTime: make(map[int]uint64),
+		prevProcTime: make(map[procKeyWin]uint64),
 	}
 }
 
@@ -103,21 +108,11 @@ func (c *windowsCollector) Collect() (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
+	// Non-blocking delta: first Collect() establishes baseline without sleeping;
+	// subsequent Collect() calls (or --once's Refresh()) compute exact deltas.
 	var usagePct float64
 	var deltaTotal uint64
-	if !c.hasPrevCPU {
-		time.Sleep(120 * time.Millisecond)
-		i2, k2, u2, err2 := readSystemTimesWindows()
-		if err2 == nil {
-			dIdle := i2 - idle
-			dTotal := (k2 - kernel) + (u2 - user)
-			if dTotal > 0 && dTotal >= dIdle {
-				deltaTotal = dTotal
-				usagePct = 100.0 * float64(dTotal-dIdle) / float64(dTotal)
-			}
-			idle, kernel, user = i2, k2, u2
-		}
-	} else {
+	if c.hasPrevCPU {
 		dIdle := idle - c.prevIdle
 		dTotal := (kernel - c.prevKernel) + (user - c.prevUser)
 		if dTotal > 0 && dTotal >= dIdle {
@@ -285,7 +280,7 @@ func readSystemTimesWindows() (uint64, uint64, uint64, error) {
 	return filetimeToUint64(idle), filetimeToUint64(kernel), filetimeToUint64(user), nil
 }
 
-func readProcessesWindows(prevTimes map[int]uint64, deltaTotal uint64, cores int) ([]ProcessInfo, int, map[int]uint64) {
+func readProcessesWindows(prevTimes map[procKeyWin]uint64, deltaTotal uint64, cores int) ([]ProcessInfo, int, map[procKeyWin]uint64) {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return nil, 0, prevTimes
@@ -299,7 +294,7 @@ func readProcessesWindows(prevTimes map[int]uint64, deltaTotal uint64, cores int
 	}
 
 	me := os.Getpid()
-	nextTimes := make(map[int]uint64, 256)
+	nextTimes := make(map[procKeyWin]uint64, 256)
 	procs := make([]ProcessInfo, 0, 256)
 	totalThreads := 0
 
@@ -334,9 +329,10 @@ func readProcessesWindows(prevTimes map[int]uint64, deltaTotal uint64, cores int
 				}
 				var ct, et, kt, ut windows.Filetime
 				if err := windows.GetProcessTimes(h, &ct, &et, &kt, &ut); err == nil {
+					key := procKeyWin{pid: pid, createTime: filetimeToUint64(ct)}
 					pt := filetimeToUint64(kt) + filetimeToUint64(ut)
-					nextTimes[pid] = pt
-					if prev, had := prevTimes[pid]; had && deltaTotal > 0 && pt >= prev {
+					nextTimes[key] = pt
+					if prev, had := prevTimes[key]; had && deltaTotal > 0 && pt >= prev {
 						cpuPct = 100.0 * float64(pt-prev) / float64(deltaTotal) * float64(cores)
 					}
 				}

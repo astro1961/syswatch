@@ -272,6 +272,11 @@ func NewIOTracker() *IOTracker {
 	return &IOTracker{}
 }
 
+// Close releases any platform resources held by the I/O tracker.
+func (t *IOTracker) Close() error {
+	return nil
+}
+
 var (
 	wholeDiskNVMe = regexp.MustCompile(`^nvme\d+n\d+$`)
 	wholeDiskSD   = regexp.MustCompile(`^(?:sd|vd|hd|xvd)[a-z]+$`)

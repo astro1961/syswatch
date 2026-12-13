@@ -16,8 +16,10 @@ import (
 	"github.com/astro1961/syswatch/internal/sysinfo"
 )
 
+// AppVersion is the semantic version string; overrideable via -ldflags at release build time.
+var AppVersion = "v0.1.0"
+
 const (
-	AppVersion  = "v0.1"
 	historySize = 180
 )
 
@@ -269,7 +271,7 @@ func (m *Model) computeGraphDims(w, h int) (waveW, halfH int) {
 	return waveW, halfH
 }
 
-// Close releases background watchers, GPU PMU handles, and goroutines cleanly.
+// Close releases background watchers, GPU PMU handles, disk I/O handles, and goroutines cleanly.
 func (m *Model) Close() {
 	if m.mapper != nil {
 		m.mapper.Stop()
@@ -277,14 +279,20 @@ func (m *Model) Close() {
 	if m.gpuCol != nil {
 		_ = m.gpuCol.Close()
 	}
+	if m.ioTracker != nil {
+		_ = m.ioTracker.Close()
+	}
 	if m.cancel != nil {
 		m.cancel()
 	}
 }
 
-// Refresh synchronously collects a fresh sample (used by --once mode).
+// Refresh synchronously collects a fresh sample (used by --once mode) and seeds visualizers.
 func (m *Model) Refresh() {
 	m.sampleOnce()
+	if m.graphMode == GraphSilicon && m.silicon != nil {
+		m.seedSilicon(12)
+	}
 }
 
 func (m *Model) sampleOnce() {

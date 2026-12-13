@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (test, vet, cross-build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test (with race detector)
+        run: go test -v -race ./...
+
+      - name: Vet (Linux & Windows)
+        run: |
+          go vet ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+
+      - name: Cross-compile static binaries
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/syswatch-linux-amd64 ./cmd/syswatch
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o dist/syswatch-linux-arm64 ./cmd/syswatch
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o dist/syswatch-windows-amd64.exe ./cmd/syswatch
+
+      - name: Smoke test (--version & --once --demo)
+        run: |
+          ./dist/syswatch-linux-amd64 --version
+          ./dist/syswatch-linux-amd64 --once --demo --mono >/dev/null
+
+  windows:
+    name: Windows (test & build)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: go test -v ./...
+
+      - name: Build & smoke test
+        run: |
+          go build -ldflags="-s -w" -o syswatch.exe ./cmd/syswatch
+          .\syswatch.exe --version
+          .\syswatch.exe --once --demo --mono | Out-Null

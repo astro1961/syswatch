@@ -33,6 +33,7 @@ var (
 	procPdhAddEnglishCounterW     = pdhDLL.NewProc("PdhAddEnglishCounterW")
 	procPdhCollectQueryData       = pdhDLL.NewProc("PdhCollectQueryData")
 	procPdhGetFormattedCounterVal = pdhDLL.NewProc("PdhGetFormattedCounterValue")
+	procPdhCloseQuery             = pdhDLL.NewProc("PdhCloseQuery")
 )
 
 // PlatformSourceName returns the UI badge label for Windows NTFS/ReFS extents.
@@ -248,6 +249,7 @@ func NewIOTracker() *IOTracker {
 	r2, _, _ := procPdhAddEnglishCounterW.Call(q, uintptr(unsafe.Pointer(rPath)), 0, uintptr(unsafe.Pointer(&rc)))
 	r3, _, _ := procPdhAddEnglishCounterW.Call(q, uintptr(unsafe.Pointer(wPath)), 0, uintptr(unsafe.Pointer(&wc)))
 	if r2 != 0 || r3 != 0 {
+		_, _, _ = procPdhCloseQuery.Call(q)
 		return t
 	}
 	_, _, _ = procPdhCollectQueryData.Call(q)
@@ -256,6 +258,20 @@ func NewIOTracker() *IOTracker {
 	t.writeCounter = wc
 	t.ok = true
 	return t
+}
+
+// Close releases the underlying Windows PDH query handle.
+func (t *IOTracker) Close() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.ok && t.query != 0 {
+		_, _, _ = procPdhCloseQuery.Call(t.query)
+		t.query = 0
+		t.readCounter = 0
+		t.writeCounter = 0
+		t.ok = false
+	}
+	return nil
 }
 
 func (t *IOTracker) Sample() IOStats {

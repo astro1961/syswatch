@@ -1,10 +1,11 @@
 # SYSWATCH — Roadmap & Update Plan
 
-## v0.1.x — Public GitHub Release Prep
+## v0.1.0 — Public GitHub Release
 
-- [ ] Remove untracked temporary image (`e57c0aada1b52994aedd1424eb0193a2.jpg`) from repository root.
-- [ ] Polish public [README.md](../README.md) for GitHub (live terminal screenshots/GIFs, badges, installation & build instructions, optional `setcap cap_perfmon+ep` note for Intel i915 Render busy%).
-- [ ] Publish repository on GitHub under MIT license and tag `v0.1.0`.
+- [x] Fix 6–7 digit PID column spacing (`CNT/PID`), `--once` Silicon Cascade seeding, Windows non-blocking baseline & PDH handle cleanup.
+- [x] Add live demo GIF, screenshots, installation guide, and `cap_perfmon` instructions to [README.md](../README.md).
+- [x] Configure GitHub Actions CI (`test -race`, `vet`, Linux/Windows builds) and tagged release workflow.
+- [x] Publish repository on GitHub under MIT license and tag `v0.1.0`.
 
 ---
 
